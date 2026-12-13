@@ -1,0 +1,36 @@
+{
+  "runs_dir": "runs/story_pipeline",
+  "python_exe": ".venv/Scripts/python.exe",
+  "topai": {
+    "url": "https://topai.io.vn/tools/studio-video-ai",
+    "package": "H3 Minimax VIP · SV20",
+    "mode": "AI tự sinh thoại&âm",
+    "aspect_ratio": "9:16",
+    "resolution": "720HD",
+    "duration_seconds": 20,
+    "fallback_max_price_vnd": 1500,
+    "priority_recheck_interval_seconds": 3600,
+    "expected_video_count": 10,
+    "max_retries_per_video": 3
+  },
+  "cms": {
+    "login_url": "https://htc1.danhngon.pro/login",
+    "content_mode": "chapter",
+    "keep_chapter_name": true,
+    "link_file_header": "FULL STORY HERE 👇👇👇"
+  },
+  "validation": {
+    "hook_min_words": 600,
+    "hook_max_words": 800,
+    "script_spoken_min_words": 35,
+    "script_spoken_max_words": 45,
+    "chapter_min_words": 2000,
+    "chapter_max_words": 2500,
+    "min_chapters": 6,
+    "max_chapters": 9,
+    "image_aspect_target": 0.5625,
+    "image_aspect_tolerance": 0.06,
+    "image_duplicate_max_hamming": 6,
+    "max_image_retries": 3
+  }
+}
