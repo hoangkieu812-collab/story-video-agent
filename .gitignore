@@ -4,5 +4,7 @@ __pycache__/
 build/
 dist/
 runs/
+.playwright_chatgpt_profile/
+.playwright_chrome_chatgpt/
 .agents/skills/story-video-pipeline/config.local.json
 .agents/skills/story-video-pipeline/**/__pycache__/

@@ -1,31 +1,176 @@
 {
   "runs_dir": "runs/story_pipeline",
   "python_exe": ".venv/Scripts/python.exe",
+  "sheet": {
+    "spreadsheet_id": "1-RJTwFccGzdEvPP57LkUlzguFpymSLlW7QX0nYRr9hs",
+    "sheet_name": "Content AI",
+    "gid": "1242075152"
+  },
+  "export": {
+    "base_dir_name": "VIDEO AI",
+    "data_subdir": "DATA",
+    "images_subdir": "imagine",
+    "image_prefix": "Script ",
+    "video_prefix": "video ",
+    "part1_suffix": "-part 1",
+    "part2_suffix": "-part 2",
+    "replace_part1_with_part2": true,
+    "prefix_folder_with_story_number": true,
+    "prefix_text_files_with_story_number": true,
+    "export_images_folder": false,
+    "export_check_to_root": false,
+    "export_gpt_models_to_root": false,
+    "check_filename": "check.txt"
+  },
+  "openai": {
+    "enabled": true,
+    "track_quota": false,
+    "base_url": "https://tuansieure.online/v1",
+    "default_model": "gpt-6.2-sol",
+    "default_reasoning_effort": "medium",
+    "hook_model": "gpt-6.3-astra",
+    "hook_reasoning_effort": "high",
+    "scripts_model": "gpt-6.3-astra",
+    "scripts_reasoning_effort": "high",
+    "blueprint_model": "gpt-6.3-astra",
+    "blueprint_reasoning_effort": "high",
+    "novel_model": "gpt-6.3-astra",
+    "novel_reasoning_effort": "medium",
+    "audit_enabled": false,
+    "audit_model": "gpt-6-sol",
+    "audit_reasoning_effort": "medium",
+    "novel_target_chapters": 8,
+    "novel_chapter_target_words": 2500,
+    "rewrite_on_validation_error": true,
+    "image_model": "gpt-image-2.6-sunburst",
+    "image_size": "1024x1536",
+    "image_quality": "high",
+    "image_provider": "topai",
+    "image_provider_fallback": "topai",
+    "timeout_seconds": 300
+  },
+  "topai_image": {
+    "default_provider": "topai",
+    "parallel_workers": 3,
+    "aspect_ratio": "9:16",
+    "build_from_scripts": true,
+    "model_chain": [
+      {
+        "model": "gpt-image-2.6-pro",
+        "server": "sv3",
+        "label": "SV3 - GPT Image 2.6 Pro (65d)"
+      },
+      {
+        "model": "gpt-image-2.6-pro/image-2",
+        "server": "sv3",
+        "label": "SV3 - GPT Image 2.6 Pro Sunburst (65d)"
+      },
+      {
+        "model": "gpt-image-2.6-pro/image",
+        "server": "sv3",
+        "label": "SV3 - GPT Image 2.6 Pro Flare (65d)"
+      },
+      {
+        "model": "gemini-image",
+        "server": "sv7",
+        "label": "SV7 - Gemini Image (81d)"
+      }
+    ],
+    "outfit_pool": [
+      "short mini skirt and fitted top",
+      "tailored mini shorts and silk spaghetti-strap camisole",
+      "flared mini skirt and cropped fitted top",
+      "tasteful micro mini dress",
+      "chic preppy pleated mini skirt and fitted blouse",
+      "glamorous spaghetti-strap satin mini dress",
+      "stylish short cocktail dress",
+      "sleek slit bodycon mini dress",
+      "off-shoulder satin mini dress",
+      "halter cutout mini dress"
+    ],
+    "prompt_template": "Create ONE single vertical 9:16 photorealistic cinematic Frame-0 opening image (no collage, no split screen, no text or watermarks) matching the EXACT frozen Frame-0 composition, camera angle, character positions, and eyelines below.\n\nCHARACTERS & VISUAL DISTINCTION:\n- Female lead: strikingly beautiful 20-year-old European woman, slim hourglass model figure, 1.72m tall, wearing a glamorous short outfit suited to the story setting (such as {outfit_hint}; randomly varied among short mini skirt, mini shorts and spaghetti-strap camisole, flared mini skirt, micro mini dress, chic preppy mini outfit, spaghetti-strap mini dress, stylish short dress, or slit bodycon mini dress — must fit the exact room/space in the scene; tasteful PG-13 high-fashion glamour, no nudity).\n- Male lead(s): tall, broad-shouldered 30-year-old European man/men, 1.86m tall. If TWO men are present, dress them distinctly so their roles are visually unmistakable (e.g., the husband in tailored suit or crisp formal dress shirt; the other man/lover in casual unbuttoned shirt or relaxed resort/evening wear).\n- EYELINE LOCK: Strictly obey the exact eye targets and head orientations specified below. Keep all mouths closed at Frame 0, and NEVER let characters look into the camera lens.\n\nCOLOR & REALISM: Bright, vibrant, realistic colors; natural peach-pink skin; clear exposure; high-end American TV drama cinematography; ultra-realistic anatomy, skin, hair, clothing, and environment.\n\nFRAME 0 BLUEPRINT FOR SCRIPT {index}:\n{script_text}"
+  },
+  "chatgpt_web": {
+    "url": "https://chatgpt.com/",
+    "browser": "msedge",
+    "user_data_dir": ".playwright_chatgpt_profile",
+    "timeout_seconds": 180,
+    "login_wait_seconds": 300,
+    "new_chat_per_frame": true,
+    "prompt_prefix": "Generate one vertical 9:16 photorealistic cinematic image matching this exact description. Do not ask clarifying questions; generate the image immediately:"
+  },
   "topai": {
     "url": "https://topai.io.vn/tools/studio-video-ai",
-    "package": "H3 Minimax VIP · SV20",
-    "mode": "AI tự sinh thoại&âm",
+    "default_mode": "15s",
     "aspect_ratio": "9:16",
-    "resolution": "720HD",
-    "duration_seconds": 20,
+    "maintenance_recheck_interval_seconds": 600,
+    "consecutive_error_limit": 3,
+    "error_cooldown_seconds": 1200,
     "fallback_max_price_vnd": 1500,
     "priority_recheck_interval_seconds": 3600,
+    "generation_max_wait_seconds": 5400,
     "expected_video_count": 10,
-    "max_retries_per_video": 3
+    "parallel_workers": 10,
+    "modes": {
+      "15s": {
+        "duration_seconds": 15,
+        "cross_model_fallback_before_prompt_adjust": true,
+        "model_chain": [
+          {
+            "model": "muse-video-7",
+            "server": "sv58",
+            "label": "SV58 - Muse Video 2",
+            "count": 3
+          },
+          {
+            "model": "muse-video-8",
+            "server": "sv59",
+            "label": "SV59 - Muse Video 2",
+            "count": 3
+          },
+          {
+            "model": "muse-video-9",
+            "server": "sv62",
+            "label": "SV62 - Muse Video 2",
+            "count": 4
+          }
+        ]
+      },
+      "20s": {
+        "duration_seconds": 20,
+        "model_chain": [
+          {
+            "model": "minimax-h3-3",
+            "server": "sv20",
+            "label": "SV20 (20s)"
+          },
+          {
+            "model": "studio-video-ai",
+            "server": "sv4",
+            "label": "SV4 (20s)"
+          }
+        ]
+      }
+    }
   },
   "cms": {
     "login_url": "https://htc1.danhngon.pro/login",
     "content_mode": "chapter",
     "keep_chapter_name": true,
+    "prefix_slug_with_story_number": true,
     "link_file_header": "FULL STORY HERE 👇👇👇"
   },
   "validation": {
     "hook_min_words": 600,
     "hook_max_words": 800,
-    "script_spoken_min_words": 35,
-    "script_spoken_max_words": 45,
-    "chapter_min_words": 2000,
-    "chapter_max_words": 2500,
+    "script_spoken_min_words": 30,
+    "script_spoken_max_words": 50,
+    "script_20s_spoken_min_words": 30,
+    "script_20s_spoken_max_words": 50,
+    "script_15s_spoken_min_words": 22,
+    "script_15s_spoken_max_words": 42,
+    "chapter_min_words": 2200,
+    "chapter_max_words": 2800,
     "min_chapters": 6,
     "max_chapters": 9,
     "image_aspect_target": 0.5625,
