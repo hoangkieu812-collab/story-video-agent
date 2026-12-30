@@ -3,10 +3,18 @@
   "mgmuse_api_keys": [
     "YOUR_MGMUSE_API_KEY"
   ],
+  "flowsmuse_api_key": "YOUR_FLOWSMUSE_API_KEY",
+  "flowsmuse_api_keys": [
+    "YOUR_FLOWSMUSE_API_KEY"
+  ],
+  "topai_api_key": "YOUR_TOPAI_API_KEY_1",
   "topai_api_keys": [
     "YOUR_TOPAI_API_KEY_1"
   ],
   "openai_api_key": "YOUR_OPENAI_API_KEY",
+  "openai_api_keys": [
+    "YOUR_OPENAI_API_KEY_1"
+  ],
   "cms_username": "YOUR_CMS_USERNAME",
   "cms_password": "YOUR_CMS_PASSWORD",
   "export_base_dir": ""

@@ -536,6 +536,23 @@ def _build_topai_image_payload(model_id: str, server_id: str, prompt: str, aspec
             "aspect_ratio": aspect_ratio,
             "n": "1",
         }
+    if server_id == "sv66" or model_id in ("gpt-image-2-6-5", "gpt-image-2-6-sunburst", "gpt-image-2-6-flare"):
+        return {
+            "model": model_id,
+            "server": server_id or "sv66",
+            "prompt": prompt,
+            "aspect_ratio": aspect_ratio,
+            "resolution": "goc",
+            "quality": "high",
+        }
+    if server_id == "sv71" or model_id.endswith("-net"):
+        return {
+            "model": model_id,
+            "server": server_id or "sv71",
+            "prompt": prompt,
+            "aspect_ratio": aspect_ratio,
+            "resolution": "2k",
+        }
     if model_id.startswith("gpt-image-"):
         return {
             "model": model_id,
@@ -563,9 +580,15 @@ def _build_topai_image_payload(model_id: str, server_id: str, prompt: str, aspec
 def _soften_safety_prompt(prompt: str) -> str:
     """Soften outfit phrasing only if a safety filter rejects a frame prompt."""
     softened = re.sub(
-        r"\bmicro mini dress\b|\bsexy preppy\b|\bsexy schoolgirl\b",
-        "chic tasteful short cocktail dress",
+        r"\bmicro mini dress\b|\bsleek slit bodycon mini dress\b|\bhalter cutout mini dress\b|\bsexy preppy\b|\bsexy schoolgirl\b",
+        "chic tasteful knee-length cocktail dress",
         prompt,
+        flags=re.IGNORECASE,
+    )
+    softened = re.sub(
+        r"\btailored mini shorts and silk spaghetti-strap camisole\b|\bshort mini skirt and fitted top\b|\bflared mini skirt and cropped fitted top\b|\bglamorous spaghetti-strap satin mini dress\b|\boff-shoulder satin mini dress\b|\bglamorous sweetheart-neck satin mini dress\b",
+        "tasteful tailored blouse and knee-length skirt",
+        softened,
         flags=re.IGNORECASE,
     )
     return softened
@@ -601,12 +624,8 @@ def _is_image_model_healthy(model: dict[str, Any] | None) -> bool:
         and model.get("server_status") in ("healthy", "active", None)
     ):
         return False
-    queue = model.get("queue")
-    if isinstance(queue, dict):
-        proc = int(queue.get("processing") or 0)
-        wait = int(queue.get("waiting") or 0)
-        if proc == 0 and wait >= 3:
-            return False
+    # NOTE: SV3 (gpt-image-2.6-pro*) stays in 'queued' until 'succeeded' and reports processing=0;
+    # do NOT reject it on (processing==0 and waiting>=3). Only reject if explicitly disabled/maintenance.
     return True
 
 
@@ -616,112 +635,181 @@ def generate_via_topai(
     out_path: Path,
     cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate a 9:16 PNG via TopAI image API using config.json model_chain (skipping stalled queues)."""
+    """Generate a 9:16 PNG via TopAI image API using config.json SV3 chain (waits & retries if SV3 is busy/errored)."""
     active_cfg = cfg or pm.load_config()
     img_cfg = active_cfg.get("topai_image", {})
     aspect_ratio = str(img_cfg.get("aspect_ratio", "9:16"))
-    queued_max_wait = int(img_cfg.get("queued_max_wait_seconds", 60))
-    chain = img_cfg.get("model_chain") or [
+    queued_max_wait = int(img_cfg.get("queued_max_wait_seconds", 180))
+    wait_retry_sec = max(5, int(img_cfg.get("wait_retry_interval_seconds", 45)))
+    wait_max_rounds = max(1, int(img_cfg.get("wait_max_rounds", 20)))
+    base_chain = img_cfg.get("model_chain") or [
         {"model": "gpt-image-2.6-pro", "server": "sv3"},
         {"model": "gpt-image-2.6-pro/image-2", "server": "sv3"},
         {"model": "gpt-image-2.6-pro/image", "server": "sv3"},
-        {"model": "gemini-image", "server": "sv7"},
+        {"model": "gpt-image-2-6-sunburst", "server": "sv66"},
+        {"model": "gpt-image-2-6-sunburst-net", "server": "sv71"},
     ]
 
-    # Prefer models whose server queue is healthy (skip stalled processing=0, waiting>=3 queues immediately)
-    models = _get_topai_models_cached(api_key)
-    if models:
-        by_id = {str(m.get("id")): m for m in models if isinstance(m, dict) and m.get("id")}
-        healthy_chain = [spec for spec in chain if _is_image_model_healthy(by_id.get(str(spec["model"])))]
-        if healthy_chain:
-            chain = healthy_chain
-
     last_err: str | None = None
-    for spec in chain:
-        mid = str(spec["model"])
-        srv = str(spec.get("server", "sv3"))
-        current_prompt = prompt
-        for safety_try in range(2):
-            payload = _build_topai_image_payload(mid, srv, current_prompt, aspect_ratio=aspect_ratio)
-            try:
-                r = requests.post(
-                    f"{BASE_URL}/v1/generations",
-                    headers=topai_api.headers(
-                        api_key,
-                        {"Content-Type": "application/json", "Idempotency-Key": f"img-{uuid.uuid4()}"},
-                    ),
-                    json=payload,
-                    timeout=30,
-                )
-                if r.status_code >= 400:
-                    last_err = f"{mid} HTTP {r.status_code}: {r.text}"
-                    if topai_api._is_key_balance_or_rate_error(last_err):
-                        raise RuntimeError(f"TopAI key balance/rate error: {last_err}")
-                    if safety_try == 0 and any(k in r.text.lower() for k in ("safety", "policy", "moderation", "nsfw")):
-                        current_prompt = _soften_safety_prompt(current_prompt)
+    for round_idx in range(wait_max_rounds):
+        chain = list(base_chain)
+        models = _get_topai_models_cached(api_key, ttl_sec=0.0 if round_idx > 0 else 60.0)
+        if models:
+            by_id = {str(m.get("id")): m for m in models if isinstance(m, dict) and m.get("id")}
+            healthy_chain = [spec for spec in chain if _is_image_model_healthy(by_id.get(str(spec["model"])))]
+            if healthy_chain:
+                chain = healthy_chain
+
+        # Phase A: Try ORIGINAL prompt across ALL models in chain first (SV3 -> SV3/image-2 -> SV3/image -> SV66 -> SV71).
+        # Phase B: ONLY if a safety/policy rejection occurred and ALL models rejected the original prompt,
+        #          soften outfit phrasing and retry the chain in basic priority order.
+        saw_safety_reject = False
+        prompt_passes: list[tuple[bool, str]] = [(False, prompt)]
+        pass_idx = 0
+        while pass_idx < len(prompt_passes):
+            is_softened, current_prompt = prompt_passes[pass_idx]
+            pass_idx += 1
+            for spec in chain:
+                mid = str(spec["model"])
+                srv = str(spec.get("server", "sv3"))
+                payload = _build_topai_image_payload(mid, srv, current_prompt, aspect_ratio=aspect_ratio)
+                try:
+                    r = requests.post(
+                        f"{BASE_URL}/v1/generations",
+                        headers=topai_api.headers(
+                            api_key,
+                            {"Content-Type": "application/json", "Idempotency-Key": f"img-{uuid.uuid4()}"},
+                        ),
+                        json=payload,
+                        timeout=30,
+                    )
+                    if r.status_code >= 400:
+                        last_err = f"{mid} HTTP {r.status_code}: {r.text}"
+                        if topai_api._is_key_balance_or_rate_error(last_err):
+                            raise RuntimeError(f"TopAI key balance/rate error: {last_err}")
+                        if any(
+                            k in r.text.lower()
+                            for k in ("safety", "policy", "moderation", "nsfw", "vi phạm", "chính sách an toàn")
+                        ):
+                            saw_safety_reject = True
                         continue
-                    break
-                gen = r.json()
-                gen_id = gen.get("id")
-                t_start = time.time()
-                deadline = t_start + 300
-                queued_deadline = t_start + queued_max_wait
-                while gen.get("status") in ("queued", "processing", "pending", None):
-                    now_t = time.time()
-                    if now_t > deadline:
-                        raise TimeoutError(f"Image job {gen_id} timed out")
-                    if gen.get("status") in ("queued", "pending", None) and now_t > queued_deadline:
-                        raise TimeoutError(f"Image job {gen_id} stalled in queued status for >{queued_max_wait}s")
-                    time.sleep(4)
-                    pr = requests.get(f"{BASE_URL}/v1/generations/{gen_id}", headers=topai_api.headers(api_key), timeout=30)
-                    if pr.status_code >= 500:
+                    gen = r.json()
+                    gen_id = gen.get("id")
+                    t_start = time.time()
+                    deadline = t_start + 360
+                    queued_deadline = t_start + queued_max_wait
+                    uncancellable_dispatched = False
+                    while gen.get("status") in ("queued", "processing", "pending", None):
+                        now_t = time.time()
+                        if now_t > deadline:
+                            c_res = topai_api.try_cancel_generation(api_key, str(gen_id))
+                            if c_res.get("gen") and c_res["gen"].get("status") == "succeeded":
+                                gen = c_res["gen"]
+                                break
+                            raise TimeoutError(f"Image job {gen_id} timed out ({c_res.get('message')})")
+                        if gen.get("status") in ("queued", "pending", None) and not uncancellable_dispatched and now_t > queued_deadline:
+                            c_res = topai_api.try_cancel_generation(api_key, str(gen_id))
+                            if c_res.get("gen") and c_res["gen"].get("status") == "succeeded":
+                                gen = c_res["gen"]
+                                break
+                            if c_res.get("cancelled"):
+                                raise TimeoutError(f"Image job {gen_id} stalled in queued status for >{queued_max_wait}s -> cancelled & refunded")
+                            if c_res.get("already_dispatched"):
+                                uncancellable_dispatched = True
+                                if c_res.get("gen"):
+                                    gen = c_res["gen"]
+                                continue
+                            raise TimeoutError(f"Image job {gen_id} stalled in queued status for >{queued_max_wait}s ({c_res.get('message')})")
+                        time.sleep(4)
+                        pr = requests.get(f"{BASE_URL}/v1/generations/{gen_id}", headers=topai_api.headers(api_key), timeout=30)
+                        if pr.status_code >= 500:
+                            continue
+                        pr.raise_for_status()
+                        gen = pr.json()
+
+                    if gen.get("status") != "succeeded":
+                        err_txt = str(gen.get("error") or "")
+                        last_err = f"{mid} status={gen.get('status')}: {err_txt}"
+                        if any(
+                            k in err_txt.lower()
+                            for k in ("safety", "policy", "moderation", "nsfw", "vi phạm", "chính sách an toàn")
+                        ):
+                            saw_safety_reject = True
                         continue
-                    pr.raise_for_status()
-                    gen = pr.json()
 
-                if gen.get("status") != "succeeded":
-                    err_txt = str(gen.get("error") or "")
-                    last_err = f"{mid} status={gen.get('status')}: {err_txt}"
-                    if safety_try == 0 and any(k in err_txt.lower() for k in ("safety", "policy", "moderation", "nsfw")):
-                        current_prompt = _soften_safety_prompt(current_prompt)
+                    files = gen.get("output", {}).get("files", [])
+                    urls = [f.get("url") for f in files if f.get("url")]
+                    if not urls:
+                        last_err = f"{mid} returned no file URLs"
                         continue
-                    break
 
-                files = gen.get("output", {}).get("files", [])
-                urls = [f.get("url") for f in files if f.get("url")]
-                if not urls:
-                    last_err = f"{mid} returned no file URLs"
-                    break
+                    dl = requests.get(urls[0], timeout=60)
+                    dl.raise_for_status()
+                    w, h = save_png_9_16(dl.content, out_path)
+                    res_meta = {"model": mid, "server": srv, "cost": gen.get("cost"), "id": gen_id, "size": f"{w}x{h}"}
+                    if is_softened:
+                        res_meta["softened"] = True
+                    return res_meta
+                except Exception as exc:
+                    last_err = f"{mid}: {exc}"
+                    if topai_api._is_key_balance_or_rate_error(str(exc)):
+                        raise
+                    continue
 
-                dl = requests.get(urls[0], timeout=60)
-                dl.raise_for_status()
-                w, h = save_png_9_16(dl.content, out_path)
-                return {"model": mid, "server": srv, "cost": gen.get("cost"), "id": gen_id, "size": f"{w}x{h}"}
-            except Exception as exc:
-                last_err = f"{mid}: {exc}"
-                if topai_api._is_key_balance_or_rate_error(str(exc)):
-                    raise
-                break
+            if not is_softened and saw_safety_reject:
+                softened = _soften_safety_prompt(prompt)
+                if softened != prompt:
+                    prompt_passes.append((True, softened))
 
-    raise RuntimeError(f"All TopAI image models failed: {last_err}")
+        if round_idx < wait_max_rounds - 1:
+            print(
+                f"[image_gen] SV3/SV66/SV71 attempts failed ({last_err}); waiting {wait_retry_sec}s before retry round "
+                f"{round_idx + 2}/{wait_max_rounds}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(wait_retry_sec)
+
+    raise RuntimeError(f"All TopAI image models failed after {wait_max_rounds} rounds: {last_err}")
 
 
-def load_openai_api_key() -> str:
-    """Load OpenAI API key from OPENAI_API_KEY env var or config.local.json."""
-    env_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if env_key:
-        return env_key
+def load_openai_api_keys(story_id: str | None = None) -> list[str]:
+    """Load all configured OpenAI API keys rotated by story_id (env + config.local.json + config.json)."""
+    keys: list[str] = []
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and not s.startswith("YOUR_") and s not in keys:
+            keys.append(s)
+
+    env_multi = os.environ.get("OPENAI_API_KEYS", "").strip()
+    if env_multi:
+        for item in env_multi.split(","):
+            _add(item)
+    _add(os.environ.get("OPENAI_API_KEY", ""))
     local_cfg_path = SCRIPT_DIR.parent / "config.local.json"
     if local_cfg_path.exists():
         data = json.loads(local_cfg_path.read_text(encoding="utf-8"))
-        val = str(data.get("openai_api_key", "")).strip()
-        if val and not val.startswith("YOUR_"):
-            return val
+        for item in data.get("openai_api_keys", []) or []:
+            _add(item)
+        _add(data.get("openai_api_key", ""))
     cfg = pm.load_config()
-    val = str(cfg.get("openai", {}).get("api_key", "")).strip()
-    if val:
-        return val
-    raise RuntimeError("Missing OpenAI API key (set OPENAI_API_KEY or openai_api_key in config.local.json).")
+    for item in cfg.get("openai", {}).get("api_keys", []) or []:
+        _add(item)
+    _add(cfg.get("openai", {}).get("api_key", ""))
+    if not keys:
+        raise RuntimeError("Missing OpenAI API key (set OPENAI_API_KEY or openai_api_key/openai_api_keys in config.local.json).")
+    if story_id and len(keys) > 1:
+        m = re.search(r"(\d+)$", str(story_id))
+        if m:
+            off = int(m.group(1)) % len(keys)
+            keys = keys[off:] + keys[:off]
+    return keys
+
+
+def load_openai_api_key(story_id: str | None = None) -> str:
+    """Load primary OpenAI API key (rotated by story_id when multiple keys are configured)."""
+    return load_openai_api_keys(story_id)[0]
 
 
 def generate_via_openai(prompt: str, out_path: Path, api_key: str | None = None) -> dict[str, Any]:
@@ -799,12 +887,12 @@ def _run_frame0_vision_gate(
     oa = cfg.get("openai", {})
     base_url = str(oa.get("base_url") or "").rstrip("/")
     model = str(oa.get("audit_model") or oa.get("default_model") or "gpt-6.2-sol")
-    api_key = ""
+    api_keys: list[str] = []
     try:
-        api_key = load_openai_api_key()
+        api_keys = load_openai_api_keys(story_dir.parent.name if story_dir.name == "DATA" else story_dir.name)
     except Exception:
         return {"ok": True, "skipped": True, "reason": "missing_openai_key", "failed_frames": []}
-    if not base_url or not api_key:
+    if not base_url or not api_keys:
         return {"ok": True, "skipped": True, "reason": "missing_openai_cfg", "failed_frames": []}
 
     hook_tags: list[str] = ["STANDARD"]
@@ -829,18 +917,28 @@ def _run_frame0_vision_gate(
 
     for bi, batch in enumerate(batches, start=1):
         tw, th = 320, 568
-        canvas = Image.new("RGB", (tw * len(batch), th), (16, 16, 16))
+        gap = 8
+        canvas = Image.new("RGB", (tw * len(batch) + gap * max(0, len(batch) - 1), th), (0, 0, 0))
         for col_i, k in enumerate(batch):
             im = Image.open(images_dir / f"frame_{k}{suffix}.png").convert("RGB").resize((tw, th))
             d = ImageDraw.Draw(im)
             d.rectangle([0, 0, 120, 32], fill=(0, 0, 0))
             d.text((8, 7), f"FRAME #{k}", fill=(255, 255, 0))
-            canvas.paste(im, (col_i * tw, 0))
+            canvas.paste(im, (col_i * (tw + gap), 0))
         strip_path = gate_dir / f"gate_strip_{bi}{suffix}.jpg"
         canvas.save(strip_path, quality=86)
         b64 = base64.b64encode(strip_path.read_bytes()).decode("ascii")
 
-        brief = "\n".join(f"- #{k}: {prompts.get(k, '')[:260]}" for k in batch)
+        brief_lines: list[str] = []
+        for k in batch:
+            sa_snippet = ""
+            sp_f = story_dir / "scripts" / f"script_{k}{suffix}.txt"
+            if sp_f.exists():
+                m_sa = re.search(r"SCENE ANCHOR:\s*(.*?)(?:\n\s*15-SECOND|\n\s*20-SECOND|\Z)", sp_f.read_text(encoding="utf-8"), re.S | re.I)
+                if m_sa:
+                    sa_snippet = f" | SCRIPT SCENE ANCHOR: {re.sub(r'\s+', ' ', m_sa.group(1)).strip()[:180]}"
+            brief_lines.append(f"- #{k}: {prompts.get(k, '')[:240]}{sa_snippet}")
+        brief = "\n".join(brief_lines)
         prompt = (
             f"You are a strict Frame-0 Quality Gate checking {len(batch)} vertical 9:16 opening photographs "
             f"BEFORE expensive video rendering. Active hook tags: {hook_tags}.\n"
@@ -854,6 +952,7 @@ def _run_frame0_vision_gate(
             "or glaring bright white phone screen aimed straight at camera lens (for PHONE_PROOF).\n"
             "5) Severe anatomy deformity (extra hands/limbs), split-screen/collage, or gibberish overlay text.\n"
             "6) Unnatural, fused, extra-fingered, or stiffly distorted hand grabbing/holding another character's arm or shoulder.\n"
+            "7) Wrong character gender, age, or count vs SCRIPT SCENE ANCHOR (e.g., two men or a young child drawn when SCRIPT SCENE ANCHOR requires an adult woman + man).\n"
             "Do NOT flag minor stylistic variations. Return STRICT JSON ONLY:\n"
             '{"results": [{"frame": "01", "status": "OK|SEVERE", "reason": "<short reason>", "fix": "<1 concise visual fix instruction if SEVERE else empty>"}]}'
         )
@@ -871,13 +970,27 @@ def _run_frame0_vision_gate(
             "max_tokens": 500,
         }
         try:
-            r = requests.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=payload,
-                timeout=60,
-            )
-            r.raise_for_status()
+            r = None
+            last_vg_exc: Exception | None = None
+            for vg_key in api_keys:
+                try:
+                    resp = requests.post(
+                        f"{base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {vg_key}", "Content-Type": "application/json"},
+                        json=payload,
+                        timeout=60,
+                    )
+                    if resp.status_code in (401, 402, 403, 429) or resp.status_code >= 500:
+                        last_vg_exc = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:160]}")
+                        continue
+                    resp.raise_for_status()
+                    r = resp
+                    break
+                except Exception as k_exc:
+                    last_vg_exc = k_exc
+                    continue
+            if r is None:
+                raise last_vg_exc or RuntimeError("Vision gate request failed on all OpenAI keys")
             txt = r.json()["choices"][0]["message"]["content"]
             m = re.search(r"\{.*\}", txt, re.DOTALL)
             parsed = json.loads(m.group(0)) if m else {"results": []}

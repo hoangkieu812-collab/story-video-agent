@@ -388,6 +388,74 @@ def write_excel_workbook(stories: list[dict[str, Any]], vi_map: dict[str, dict[s
         return fallback
 
 
+def _chunk_latest_mtime(chunk: list[dict[str, Any]]) -> float:
+    """Return latest mtime across folder, state.json, review_vi.json, and mp4s in a chunk."""
+    latest = 0.0
+    for item in chunk:
+        for p in (item["export_dir"], item["data_dir"] / "state.json", item["data_dir"] / "review_vi.json"):
+            try:
+                if p.exists():
+                    mt = p.stat().st_mtime
+                    if mt > latest:
+                        latest = mt
+            except OSError:
+                pass
+        try:
+            for mp4 in item["export_dir"].glob("*.mp4"):
+                mt = mp4.stat().st_mtime
+                if mt > latest:
+                    latest = mt
+        except OSError:
+            pass
+    return latest
+
+
+def _group_stories_into_chunks(stories: list[dict[str, Any]], chunk_size: int) -> list[tuple[int, int, list[dict[str, Any]]]]:
+    """Group numbered stories into fixed 200-story buckets (1-200, 201-400, ...), returning (first_num, last_num, items)."""
+    if chunk_size <= 0:
+        nums = [s["num"] for s in stories if s["num"] < 999999]
+        return [(min(nums) if nums else 1, max(nums) if nums else len(stories), stories)]
+    buckets: dict[int, list[dict[str, Any]]] = {}
+    extra: list[dict[str, Any]] = []
+    for s in stories:
+        n = int(s["num"])
+        if n < 999999 and n >= 1:
+            b = (n - 1) // chunk_size
+            buckets.setdefault(b, []).append(s)
+        else:
+            extra.append(s)
+    out: list[tuple[int, int, list[dict[str, Any]]]] = []
+    for b in sorted(buckets.keys()):
+        items = buckets[b]
+        first_n = int(items[0]["num"])
+        last_n = int(items[-1]["num"])
+        out.append((first_n, last_n, items))
+    if extra:
+        if out:
+            f_n, l_n, items = out[-1]
+            out[-1] = (f_n, l_n, items + extra)
+        else:
+            out.append((1, len(extra), extra))
+    return out
+
+
+def _cleanup_stale_chunk_files(base_dir: Path, stem_prefix: str, first_n: int, keep_path: Path, bucket_start: int, bucket_end: int) -> None:
+    """Remove older TONG_HOP_SCRIPT_<start>-<old_end>.xlsx files belonging to the same 200-story bucket."""
+    pat = re.compile(rf"^{re.escape(stem_prefix)}_(\d+)-(\d+)\.xlsx$", re.I)
+    for cand in base_dir.glob(f"{stem_prefix}_*-*.xlsx"):
+        if cand.resolve() == keep_path.resolve():
+            continue
+        m = pat.match(cand.name)
+        if not m:
+            continue
+        c_first, c_last = int(m.group(1)), int(m.group(2))
+        if c_first >= bucket_start and c_last <= bucket_end and (c_first == first_n or (c_first <= bucket_end and c_last < bucket_end)):
+            try:
+                cand.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def sync_story_and_workbook(
     story_id: str | None = None,
     *,
@@ -396,10 +464,16 @@ def sync_story_and_workbook(
     force_translate: bool = False,
     out_file: Path | None = None,
     only_ids: list[str] | None = None,
+    chunk_size: int | None = None,
+    force_rebuild: bool = False,
 ) -> dict[str, Any]:
     cfg = pm.load_config()
     base_dir = pm.get_video_ai_base_dir(cfg)
-    target_xlsx = out_file or (base_dir / "TONG_HOP_SCRIPT.xlsx")
+    eff_chunk_size = int(
+        chunk_size
+        if chunk_size is not None
+        else (0 if out_file is not None else cfg.get("export", {}).get("excel_chunk_size", 200))
+    )
     base_url, keys, model = _get_openai_settings(cfg)
 
     all_stories = discover_stories(base_dir, story_ids=only_ids)
@@ -450,10 +524,39 @@ def sync_story_and_workbook(
                 if done_n % 25 == 0 or done_n == len(to_translate):
                     _log(f"[Excel VI] Progress {done_n}/{len(to_translate)} | translated={translated_now}, cached={cached_cnt}, errs={len(errors)} ({time.time()-t0:.1f}s)")
 
-    # Write workbook under manifest lock so parallel batch workers never collide
+    # Write workbook(s) under manifest lock so parallel batch workers never collide
     runs_dir = pm.get_runs_dir(cfg)
+    saved_paths: list[str] = []
+    rebuilt_paths: list[str] = []
     with pm.manifest_lock(runs_dir):
-        saved_path = write_excel_workbook(all_stories, vi_map, target_xlsx)
+        if out_file is not None or eff_chunk_size <= 0:
+            target_xlsx = out_file or (base_dir / "TONG_HOP_SCRIPT.xlsx")
+            saved_path = write_excel_workbook(all_stories, vi_map, target_xlsx)
+            saved_paths.append(str(saved_path))
+            rebuilt_paths.append(str(saved_path))
+        else:
+            chunks = _group_stories_into_chunks(all_stories, eff_chunk_size)
+            for first_n, last_n, items in chunks:
+                bucket_idx = max(0, (first_n - 1) // eff_chunk_size)
+                b_start = bucket_idx * eff_chunk_size + 1
+                b_end = (bucket_idx + 1) * eff_chunk_size
+                target_xlsx = base_dir / f"TONG_HOP_SCRIPT_{first_n:03d}-{last_n:03d}.xlsx"
+                # Skip rewriting unchanged historical chunks for fast batch syncing
+                need_write = force_rebuild or not target_xlsx.exists()
+                if not need_write:
+                    try:
+                        xlsx_mt = target_xlsx.stat().st_mtime
+                        if _chunk_latest_mtime(items) > xlsx_mt + 1.0:
+                            need_write = True
+                    except OSError:
+                        need_write = True
+                if need_write:
+                    saved_path = write_excel_workbook(items, vi_map, target_xlsx)
+                    _cleanup_stale_chunk_files(base_dir, "TONG_HOP_SCRIPT", first_n, saved_path, b_start, b_end)
+                    saved_paths.append(str(saved_path))
+                    rebuilt_paths.append(str(saved_path))
+                else:
+                    saved_paths.append(str(target_xlsx))
 
     return {
         "ok": True,
@@ -463,19 +566,24 @@ def sync_story_and_workbook(
         "cached": cached_cnt,
         "errors_count": len(errors),
         "errors_sample": errors[:10],
-        "output_xlsx": str(saved_path),
+        "chunk_size": eff_chunk_size,
+        "output_xlsx": saved_paths[-1] if saved_paths else "",
+        "output_xlsx_files": saved_paths,
+        "rebuilt_xlsx_files": rebuilt_paths,
         "model": model,
     }
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Export master 2-tab (EN + VI) review Excel workbook for G:\\VIDEO AI")
-    p.add_argument("--story-id", default="", help="Only translate this single story ID before rebuilding the full workbook")
+    p = argparse.ArgumentParser(description="Export master 2-tab (EN + VI) review Excel workbook(s) for G:\\VIDEO AI (split every 200 stories)")
+    p.add_argument("--story-id", default="", help="Only translate this single story ID before rebuilding the workbook")
     p.add_argument("--only-ids", nargs="*", default=None, help="Include ONLY these story IDs in the workbook")
     p.add_argument("--no-translate", action="store_true", help="Skip GPT Vietnamese translation (use existing cache only)")
     p.add_argument("--force-translate", action="store_true", help="Re-translate even if DATA/review_vi.json exists")
+    p.add_argument("--force-rebuild", action="store_true", help="Force rewrite all split Excel chunks even if unchanged")
+    p.add_argument("--chunk-size", type=int, default=None, help="Stories per Excel file (default from config.json: 200; 0=single file)")
     p.add_argument("--workers", type=int, default=12, help="Parallel GPT translation workers (default: 12)")
-    p.add_argument("--out", default="", help="Optional custom output .xlsx path")
+    p.add_argument("--out", default="", help="Optional custom single output .xlsx path")
     args = p.parse_args()
 
     res = sync_story_and_workbook(
@@ -485,6 +593,8 @@ def main() -> int:
         force_translate=args.force_translate,
         out_file=Path(args.out) if args.out else None,
         only_ids=args.only_ids,
+        chunk_size=args.chunk_size,
+        force_rebuild=args.force_rebuild,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

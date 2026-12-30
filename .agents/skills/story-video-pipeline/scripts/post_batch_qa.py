@@ -253,16 +253,19 @@ def _compose_grid(
     cols: int,
     tile_size: tuple[int, int],
     quality: int,
+    gap: int = 8,
 ) -> pathlib.Path | None:
     if not tiles:
         return None
     tw, th = tile_size
     cols = max(1, min(cols, len(tiles)))
     rows = math.ceil(len(tiles) / cols)
-    canvas = Image.new("RGB", (tw * cols, th * rows), (0, 0, 0))
+    canvas_w = tw * cols + gap * max(0, cols - 1)
+    canvas_h = th * rows + gap * max(0, rows - 1)
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (0, 0, 0))
     for i, im in enumerate(tiles):
         r, c = divmod(i, cols)
-        canvas.paste(im, (c * tw, r * th))
+        canvas.paste(im, (c * (tw + gap), r * (th + gap)))
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_jpg, quality=quality)
     return out_jpg
@@ -371,7 +374,7 @@ def _vision_check(
         f"Whisper speech transcript: {transcript_line}\n"
         "Compare the visuals strictly against the script below:\n"
         f"--- SCRIPT ---\n{script_snippet or '(no script text)'}\n--- END SCRIPT ---\n\n"
-        "Check ONLY for REAL visible defects (do NOT flag intentional script cuts or natural motion):\n"
+        "Check ONLY for REAL visible defects (do NOT flag intentional script cuts or natural motion; NOTE: each tile in the 5x3 grid is a SEPARATE timestamp separated by black borders — NEVER mistake a face/shoulder near the edge of an adjacent tile for a duplicate/extra character inside the current tile):\n"
         "(1) Unnatural covert proximity (hidden observer within arm's reach in sharp focus) or unaware speakers looking at observer/camera lens,\n"
         "(2) PA2 rack-focus failure: observer turning face too early (<9s), failing to rack-focus at 11-14s, or severely aged/mutated face,\n"
         "(3) Extra 3rd hand, deformed hand/limb, or smartphone morphing into a book/paper/glowing aura,\n"
@@ -511,9 +514,20 @@ def qa_one_story(
         return res
 
     st_p = sdir / "state.json"
+    st: dict[str, Any] = {}
     if st_p.exists():
         st = json.loads(st_p.read_text(encoding="utf-8"))
         res["row_index"] = st.get("row_index")
+        vmap_st = st.get("videos") if isinstance(st.get("videos"), dict) else {}
+        stopped_ns = sorted(
+            idx for idx, val in vmap_st.items()
+            if str(val or "") == "stopped_policy_no_soften"
+        )
+        if stopped_ns:
+            res["no_soften_policy_stopped_clips"] = stopped_ns
+            res["tier1_flags"].append(f"no_soften_policy_stopped({','.join(stopped_ns)})")
+            res["tier3_escalate"] = True
+            _escalate_severity(res, "SEVERE")
 
     for ip_name in ("image_prompts.json", "topai_image_prompts.json"):
         ip_path = sdir / "scripts" / ip_name
@@ -892,6 +906,11 @@ def main() -> int:
         "severe_count": sum(1 for r in rows if r["severity"] == "SEVERE"),
         "minor_count": sum(1 for r in rows if r["severity"] == "MINOR"),
         "ok_count": sum(1 for r in rows if r["severity"] == "OK"),
+        "no_soften_policy_stopped_stories": [
+            {"story_id": r["story_id"], "row_index": r.get("row_index"), "clips": r["no_soften_policy_stopped_clips"]}
+            for r in rows
+            if r.get("no_soften_policy_stopped_clips")
+        ],
         "stories": rows,
     }
     (out_dir / "qa_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

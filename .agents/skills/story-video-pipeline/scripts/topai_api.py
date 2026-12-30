@@ -25,6 +25,7 @@ LOCAL_CONFIG_PATH = SKILL_DIR / "config.local.json"
 BASE_URL = "https://topai.io.vn/api"
 
 sys.path.insert(0, str(SCRIPT_DIR))
+import flowsmuse_api  # noqa: E402
 import mgmuse_api  # noqa: E402
 import pipeline_manager as pm  # noqa: E402
 import validators  # noqa: E402
@@ -265,20 +266,20 @@ def _quick_auto_heal_check(mp4_path: Path, target_dur: float = 15.0) -> str | No
     return None
 
 
-def _check_frame0_fidelity(ref_img_path: Path, mp4_path: Path) -> str | None:
-    """Fast ~0.25s FFmpeg gate catching MGMUSE silent Frame-0 drops and localized modesty repaints.
+def _measure_frame0_fidelity(ref_img_path: Path, mp4_path: Path) -> tuple[str | None, dict[str, Any]]:
+    """Measure Frame-0 fidelity metrics and enforce the strict drift/modesty-repaint gate.
 
     Calibrated on 80 real batch clips (451-458):
       - Tier A (full drop / scene or outfit replacement): global MAD >= 15.0 OR corr < 0.90 OR top2_cell_MAD >= 30.0
       - Tier B (localized modesty repaint, e.g. 457 S10 dress cover-up on identical room):
         top1_cell_MAD >= 23.0 AND top2_cell_MAD >= 19.0 AND top3_cell_MAD >= 17.5 AND min_cell_corr <= 0.72
-    Achieves 100% recall on all known censored/dropped MGMUSE clips (8/8) with 0% false positives (0/60+).
+    Returns (error_string_or_None, metrics_dict).
     """
     import io
     import subprocess
 
     if not ref_img_path.exists() or not mp4_path.exists():
-        return None
+        return None, {}
     try:
         import imageio_ffmpeg
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -288,7 +289,7 @@ def _check_frame0_fidelity(ref_img_path: Path, mp4_path: Path) -> str | None:
         import numpy as np
         from PIL import Image
     except Exception:
-        return None
+        return None, {}
 
     try:
         proc = subprocess.run(
@@ -301,22 +302,43 @@ def _check_frame0_fidelity(ref_img_path: Path, mp4_path: Path) -> str | None:
             timeout=15,
         )
         if proc.returncode != 0 or not proc.stdout:
-            return None
+            return None, {}
 
         w, h = 144, 256
         with Image.open(ref_img_path) as ref_im:
-            a = np.asarray(ref_im.convert("RGB").resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
+            a_full = np.asarray(ref_im.convert("RGB").resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
         with Image.open(io.BytesIO(proc.stdout)) as vid_im:
-            b = np.asarray(vid_im.convert("RGB").resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
+            b_full = np.asarray(vid_im.convert("RGB").resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
 
-        global_mad = float(np.mean(np.abs(a - b)))
+        # Allow ±4px camera-pan alignment on Frame 0 (e.g. SV58 HD subtle pan from Frame 0) without masking true drifts
+        best_mad = float(np.mean(np.abs(a_full - b_full)))
+        a, b = a_full, b_full
+        best_dy, best_dx = 0, 0
+        if best_mad > 8.0:
+            for dy in range(-4, 5):
+                for dx in range(-4, 5):
+                    if dy == 0 and dx == 0:
+                        continue
+                    ys = slice(max(0, dy), h + min(0, dy))
+                    xs = slice(max(0, dx), w + min(0, dx))
+                    ry = slice(max(0, -dy), h + min(0, -dy))
+                    rx = slice(max(0, -dx), w + min(0, -dx))
+                    aa, bb = a_full[ry, rx], b_full[ys, xs]
+                    m = float(np.mean(np.abs(aa - bb)))
+                    if m < best_mad:
+                        best_mad = m
+                        a, b = aa, bb
+                        best_dy, best_dx = dy, dx
+
+        global_mad = best_mad
         af = a.reshape(-1) - float(a.mean())
         bf = b.reshape(-1) - float(b.mean())
         global_corr = float(np.dot(af, bf) / (float(np.linalg.norm(af)) * float(np.linalg.norm(bf)) + 1e-8))
 
-        # 8x4 spatial grid (32 cells of 32x36 px) for localized outfit/modesty repaint detection
+        # 8x4 spatial grid (32 cells) for localized outfit/modesty repaint detection
         gy, gx = 8, 4
-        ch, cw = h // gy, w // gx
+        ah, aw = a.shape[:2]
+        ch, cw = ah // gy, aw // gx
         cell_mads: list[float] = []
         cell_corrs: list[float] = []
         for r in range(gy):
@@ -332,14 +354,46 @@ def _check_frame0_fidelity(ref_img_path: Path, mp4_path: Path) -> str | None:
         cell_mads.sort(reverse=True)
         top1, top2, top3 = cell_mads[0], cell_mads[1], cell_mads[2]
         min_cc = min(cell_corrs)
+        metrics: dict[str, Any] = {
+            "global_mad": round(global_mad, 2),
+            "global_corr": round(global_corr, 4),
+            "shift_dy": best_dy,
+            "shift_dx": best_dx,
+            "top1": round(top1, 2),
+            "top2": round(top2, 2),
+            "top3": round(top3, 2),
+            "min_cc": round(min_cc, 4),
+        }
 
         if global_mad >= 15.0 or global_corr < 0.90 or top2 >= 30.0:
-            return f"frame0_drift(mad={global_mad:.1f},corr={global_corr:.2f},top2={top2:.1f})"
+            return f"frame0_drift(mad={global_mad:.1f},corr={global_corr:.2f},top2={top2:.1f})", metrics
         if top1 >= 23.0 and top2 >= 19.0 and top3 >= 17.5 and min_cc <= 0.72:
-            return f"frame0_modesty_repaint(top1={top1:.1f},top2={top2:.1f},top3={top3:.1f},min_cc={min_cc:.2f})"
+            return f"frame0_modesty_repaint(top1={top1:.1f},top2={top2:.1f},top3={top3:.1f},min_cc={min_cc:.2f})", metrics
+        return None, metrics
     except Exception:
-        return None
-    return None
+        return None, {}
+
+
+def _check_frame0_fidelity(ref_img_path: Path, mp4_path: Path) -> str | None:
+    """Fast ~0.25s FFmpeg gate catching silent Frame-0 drops and localized modesty repaints."""
+    err, _ = _measure_frame0_fidelity(ref_img_path, mp4_path)
+    return err
+
+
+_QUALITY_STATS_LOCK = threading.Lock()
+
+
+def _append_quality_stat(runs_dir: Path, entry: dict[str, Any]) -> None:
+    """Append a structured quality/gate telemetry record to provider_quality_stats.jsonl."""
+    try:
+        path = runs_dir / "provider_quality_stats.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"at": pm.now_iso(), **entry}, ensure_ascii=False) + "\n"
+        with _QUALITY_STATS_LOCK:
+            with path.open("a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
 
 
 def resolve_script_path(story_dir: Path, idx: str, suffix: str = "") -> Path:
@@ -774,6 +828,8 @@ def is_prompt_or_image_rejection(err_msg: str) -> bool:
         for tok in (
             "không tạo được video từ mô tả hoặc ảnh",
             "mô tả hoặc ảnh",
+            "đổi ảnh hoặc mô tả",
+            "từ chối tạo",
             "sửa mô tả",
             "đổi ảnh tham chiếu",
             "moderation",
@@ -798,6 +854,62 @@ def _is_quota_or_unavailable_error(err_msg: str) -> bool:
             "stalled in queued",
         )
     )
+
+
+def try_cancel_generation(api_key: str, gen_id: str) -> dict[str, Any]:
+    """Call POST /v1/generations/{id}/cancel to cancel & refund a still-queued job before switching servers.
+
+    Returns dict with:
+      - cancelled: True if cancelled & refunded (or already failed/cancelled)
+      - already_dispatched: True if HTTP 409 and job is still running upstream (do NOT abandon/double-spend)
+      - gen: latest generation JSON dict when available
+      - message: short reason
+    """
+    if not gen_id:
+        return {"cancelled": False, "already_dispatched": False, "gen": None, "message": "missing_id"}
+    try:
+        r = requests.post(
+            f"{BASE_URL}/v1/generations/{gen_id}/cancel",
+            headers=headers(api_key),
+            timeout=15,
+        )
+        if r.status_code in (200, 201):
+            data = r.json() if r.content else {}
+            st = str(data.get("status") or "").lower()
+            if st in ("cancelled", "failed") or bool(data.get("refunded")):
+                return {"cancelled": True, "already_dispatched": False, "gen": data, "message": f"cancelled:{st}"}
+        elif r.status_code == 409:
+            try:
+                gr = requests.get(f"{BASE_URL}/v1/generations/{gen_id}", headers=headers(api_key), timeout=15)
+                if gr.status_code == 200:
+                    latest = gr.json()
+                    lst = str(latest.get("status") or "").lower()
+                    if lst == "succeeded":
+                        return {"cancelled": False, "already_dispatched": False, "gen": latest, "message": "already_succeeded"}
+                    if lst in ("failed", "cancelled"):
+                        return {"cancelled": True, "already_dispatched": False, "gen": latest, "message": f"already_{lst}"}
+                    return {"cancelled": False, "already_dispatched": True, "gen": latest, "message": "http_409_dispatched"}
+            except Exception:
+                pass
+            return {"cancelled": False, "already_dispatched": True, "gen": None, "message": f"http_409:{r.text[:120]}"}
+        else:
+            return {"cancelled": False, "already_dispatched": False, "gen": None, "message": f"http_{r.status_code}:{r.text[:120]}"}
+    except Exception as exc:
+        return {"cancelled": False, "already_dispatched": False, "gen": None, "message": f"cancel_exc:{exc}"}
+
+    try:
+        gr = requests.get(f"{BASE_URL}/v1/generations/{gen_id}", headers=headers(api_key), timeout=15)
+        if gr.status_code == 200:
+            latest = gr.json()
+            lst = str(latest.get("status") or "").lower()
+            if lst in ("cancelled", "failed"):
+                return {"cancelled": True, "already_dispatched": False, "gen": latest, "message": f"verified_{lst}"}
+            if lst == "succeeded":
+                return {"cancelled": False, "already_dispatched": False, "gen": latest, "message": "already_succeeded"}
+            return {"cancelled": False, "already_dispatched": (latest.get("cancellable") is False), "gen": latest, "message": f"status_{lst}"}
+    except Exception:
+        pass
+    return {"cancelled": False, "already_dispatched": False, "gen": None, "message": "unknown"}
 
 
 def create_and_poll(
@@ -844,17 +956,37 @@ def create_and_poll(
 
     deadline = time.time() + max_wait
     queued_since: float | None = time.time() if gen.get("status") in ("queued", "pending", None) else None
+    uncancellable_dispatched = False
     while gen.get("status") in ("queued", "processing", "pending", None):
         now = time.time()
         if now > deadline:
-            raise TimeoutError(f"Generation {gen_id} timed out after {max_wait}s")
+            c_res = try_cancel_generation(api_key, str(gen_id))
+            if c_res.get("gen") and c_res["gen"].get("status") == "succeeded":
+                gen = c_res["gen"]
+                break
+            raise TimeoutError(f"Generation {gen_id} timed out after {max_wait}s ({c_res.get('message')})")
         st_now = gen.get("status")
-        if st_now in ("queued", "pending", None):
+        if st_now in ("queued", "pending", None) and not uncancellable_dispatched:
             if queued_since is None:
                 queued_since = now
             elif queued_max_wait > 0 and (now - queued_since) > queued_max_wait:
+                c_res = try_cancel_generation(api_key, str(gen_id))
+                if c_res.get("gen") and c_res["gen"].get("status") == "succeeded":
+                    gen = c_res["gen"]
+                    break
+                if c_res.get("cancelled"):
+                    raise TimeoutError(
+                        f"Generation {gen_id} stalled in queued status for >{queued_max_wait}s -> cancelled & refunded (server_stalled_maintenance)"
+                    )
+                if c_res.get("already_dispatched"):
+                    # Already dispatched to upstream GPU and paid; keep polling up to max_wait instead of double-paying!
+                    uncancellable_dispatched = True
+                    queued_since = None
+                    if c_res.get("gen"):
+                        gen = c_res["gen"]
+                    continue
                 raise TimeoutError(
-                    f"Generation {gen_id} stalled in queued status for >{queued_max_wait}s (server_stalled_maintenance)"
+                    f"Generation {gen_id} stalled in queued status for >{queued_max_wait}s ({c_res.get('message')}, server_stalled_maintenance)"
                 )
         else:
             queued_since = None
@@ -2130,13 +2262,18 @@ def execute_single_clip_task(
     story_lock: threading.Lock,
     topai_key_ring: list[str],
     mgmuse_keys: list[str],
+    flowsmuse_keys: list[str] | None = None,
     topai_models_cache: list[dict[str, Any]] | None = None,
     mgmuse_upload_cache: dict[tuple[str, str, str], str] | None = None,
+    flowsmuse_upload_cache: dict[tuple[str, str, str], str] | None = None,
     topai_upload_cache: dict[tuple[str, str], str] | None = None,
     upload_cache_lock: threading.Lock | None = None,
     mgmuse_worker_slot: int | None = None,
+    flowsmuse_worker_slot: int | None = None,
+    topai_worker_slot: int | None = None,
+    prefer_strict_frame0: bool = False,
 ) -> dict[str, Any]:
-    """Execute one (story_id, clip_idx) render on a specific provider ('mgmuse' or 'topai') for Global Video Pool.
+    """Execute one (story_id, clip_idx) render on a specific provider ('mgmuse', 'flowsmuse', or 'topai') for Global Video Pool.
 
     Returns a structured dict with status in:
       - 'done'              : clip saved & state.json updated
@@ -2174,7 +2311,14 @@ def execute_single_clip_task(
         except Exception:
             pass
 
-    def _save_done(tmp_vid: Path, display_name: str, label: str, meta: dict[str, Any], is_top: bool) -> dict[str, Any]:
+    def _save_done(
+        tmp_vid: Path,
+        display_name: str,
+        label: str,
+        meta: dict[str, Any],
+        is_top: bool,
+        quality_metrics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         with story_lock:
             for att_mv in range(2):
                 cur_dir, cur_sp, st_cur = _load_st()
@@ -2195,6 +2339,8 @@ def execute_single_clip_task(
             st_cur.setdefault("video_files", {})[idx] = final_vid.name
             if dur_sec is not None:
                 st_cur.setdefault("video_durations", {})[idx] = dur_sec
+            if quality_metrics:
+                st_cur.setdefault("video_quality", {})[idx] = quality_metrics
             st_cur["active_model"] = label
             st_cur["video_mode"] = spec["mode"]
             if is_top:
@@ -2209,6 +2355,7 @@ def execute_single_clip_task(
             "path": str(final_vid),
             "model_name": display_name,
             "duration_sec": dur_sec,
+            "quality_metrics": quality_metrics or {},
             **meta,
         }
 
@@ -2234,114 +2381,153 @@ def execute_single_clip_task(
     stage_dir.mkdir(parents=True, exist_ok=True)
     tmp_video = stage_dir / f"video_{idx}_{provider}_{int(time.time()*1000) % 100000}.tmp.mp4"
 
-    # === PROVIDER 1: MGMUSE ===
-    if provider == "mgmuse":
-        if not mgmuse_keys:
-            return {"status": "provider_cooldown", "provider": "mgmuse", "error": "No MGMUSE API key configured"}
+    # === PROVIDER 1A / 1B: MGMUSE & MUSEFLOWS (uniform muse2api-class flow) ===
+    if provider in ("mgmuse", "flowsmuse"):
+        is_fm = provider == "flowsmuse"
+        prov_mod: Any = flowsmuse_api if is_fm else mgmuse_api
+        prov_keys = (
+            (flowsmuse_keys if flowsmuse_keys is not None else flowsmuse_api.load_flowsmuse_api_keys())
+            if is_fm
+            else mgmuse_keys
+        )
+        prov_cfg = cfg.get("flowsmuse", {}) if is_fm else mgmuse_cfg
+        prov_name = "MuseFlows" if is_fm else "MGMUSE"
+        if not prov_keys:
+            return {"status": "provider_cooldown", "provider": provider, "error": f"No {prov_name} API key configured"}
         shared_cd = _load_shared_server_health(runs_dir)
-        if "mgmuse" in shared_cd:
-            return {"status": "provider_cooldown", "provider": "mgmuse", "error": f"MGMUSE in cooldown until {shared_cd['mgmuse']}"}
+        if provider in shared_cd:
+            return {
+                "status": "provider_cooldown",
+                "provider": provider,
+                "error": f"{prov_name} in cooldown until {shared_cd[provider]}",
+            }
 
-        mg_base = str(mgmuse_cfg.get("base_url") or mgmuse_api.DEFAULT_BASE_URL)
-        mg_model = str(mgmuse_cfg.get("model") or "muse_video_2")
-        mg_res = str(mgmuse_cfg.get("resolution") or "720p")
-        mg_ar = str(mgmuse_cfg.get("aspect_ratio") or "9:16")
-        mg_display = str(mgmuse_cfg.get("label") or "MGMUSE - Muse Video 2")
-        mg_label = f"{mg_display} ({mg_model} · mgmuse)"
-        mg_max_wait = int(mgmuse_cfg.get("generation_max_wait_seconds", 1500))
-        mg_q_wait = int(mgmuse_cfg.get("queued_max_wait_seconds", 480))
-        mg_q = int(mgmuse_cfg.get("jpeg_quality", 90))
-        mg_up_conc = int(mgmuse_cfg.get("upload_concurrency", 3))
-        if mgmuse_worker_slot is not None:
-            offset = int(mgmuse_worker_slot) % len(mgmuse_keys)
-        else:
-            offset = (story_num + v_num) % len(mgmuse_keys)
-        k_order = mgmuse_keys[offset:] + mgmuse_keys[:offset]
+        p_base = str(prov_cfg.get("base_url") or prov_mod.DEFAULT_BASE_URL)
+        p_model = str(prov_cfg.get("model") or ("muse-video" if is_fm else "muse_video_2"))
+        p_res = str(prov_cfg.get("resolution") or "720p")
+        p_ar = str(prov_cfg.get("aspect_ratio") or "9:16")
+        p_display = str(prov_cfg.get("label") or ("MuseFlows - Muse Video 2" if is_fm else "MGMUSE - Muse Video 2"))
+        p_label = f"{p_display} ({p_model} · {provider})"
+        p_max_wait = int(prov_cfg.get("generation_max_wait_seconds", 1500))
+        p_q_wait = int(prov_cfg.get("queued_max_wait_seconds", 480))
+        p_q = int(prov_cfg.get("jpeg_quality", 90))
+        p_up_conc = int(prov_cfg.get("upload_concurrency", 4 if is_fm else 3))
+        p_slot = flowsmuse_worker_slot if is_fm else mgmuse_worker_slot
+        p_cache = flowsmuse_upload_cache if is_fm else mgmuse_upload_cache
+        offset = (int(p_slot) % len(prov_keys)) if p_slot is not None else ((story_num + v_num) % len(prov_keys))
+        k_order = prov_keys[offset:] + prov_keys[:offset]
 
         try:
-            primary_mg_key = k_order[0]
-            cache_key = (story_id, idx, primary_mg_key[:12])
-            mg_fid = None
-            if mgmuse_upload_cache is not None and upload_cache_lock is not None:
+            primary_key = k_order[0]
+            cache_key = (story_id, idx, primary_key[:12])
+            img_ref = None
+            if p_cache is not None and upload_cache_lock is not None:
                 with upload_cache_lock:
-                    mg_fid = mgmuse_upload_cache.get(cache_key)
-            if not mg_fid:
+                    img_ref = p_cache.get(cache_key)
+            if not img_ref:
                 last_u_exc: Exception | None = None
                 for k_c in k_order:
                     try:
-                        mg_fid = mgmuse_api.upload_image_jpeg(
-                            k_c, img_path, base_url=mg_base, quality=mg_q,
-                            lock_dir=runs_dir, upload_concurrency=mg_up_conc, slot_hint=story_num + v_num,
+                        img_ref = prov_mod.upload_image_jpeg(
+                            k_c, img_path, base_url=p_base, quality=p_q,
+                            lock_dir=runs_dir, upload_concurrency=p_up_conc, slot_hint=story_num + v_num,
                         )
-                        primary_mg_key = k_c
+                        primary_key = k_c
                         break
                     except Exception as u_exc:
                         last_u_exc = u_exc
-                        if mgmuse_api.is_balance_or_rate_error(str(u_exc)):
+                        if prov_mod.is_balance_or_rate_error(str(u_exc)):
                             continue
                         raise
-                if not mg_fid:
-                    raise last_u_exc or RuntimeError("MGMUSE image upload failed")
-                if mgmuse_upload_cache is not None and upload_cache_lock is not None:
+                if not img_ref:
+                    raise last_u_exc or RuntimeError(f"{prov_name} image upload failed")
+                if p_cache is not None and upload_cache_lock is not None:
                     with upload_cache_lock:
-                        mgmuse_upload_cache[(story_id, idx, primary_mg_key[:12])] = mg_fid
+                        p_cache[(story_id, idx, primary_key[:12])] = img_ref
 
-            mg_meta = None
+            prov_meta = None
             last_g_exc: Exception | None = None
-            gen_key_order = [primary_mg_key] + [k for k in k_order if k != primary_mg_key]
+            gen_key_order = [primary_key] + [k for k in k_order if k != primary_key]
+            t_submit0 = time.monotonic()
             for k_c in gen_key_order:
                 try:
-                    cur_fid = mg_fid
-                    if k_c != primary_mg_key:
-                        cur_fid = mgmuse_api.upload_image_jpeg(
-                            k_c, img_path, base_url=mg_base, quality=mg_q,
-                            lock_dir=runs_dir, upload_concurrency=mg_up_conc, slot_hint=story_num + v_num,
+                    cur_ref = img_ref
+                    if k_c != primary_key:
+                        cur_ref = prov_mod.upload_image_jpeg(
+                            k_c, img_path, base_url=p_base, quality=p_q,
+                            lock_dir=runs_dir, upload_concurrency=p_up_conc, slot_hint=story_num + v_num,
                         )
-                    mg_meta = mgmuse_api.create_and_poll(
-                        k_c, base_url=mg_base, model=mg_model, prompt=prompt, file_id=cur_fid,
-                        out_path=tmp_video, duration=int(target_dur), aspect_ratio=mg_ar,
-                        resolution=mg_res, max_wait=mg_max_wait, queued_max_wait=mg_q_wait,
+                    ref_kw = {"image_ref": cur_ref} if is_fm else {"file_id": cur_ref}
+                    prov_meta = prov_mod.create_and_poll(
+                        k_c, base_url=p_base, model=p_model, prompt=prompt,
+                        out_path=tmp_video, duration=int(target_dur), aspect_ratio=p_ar,
+                        resolution=p_res, max_wait=p_max_wait, queued_max_wait=p_q_wait,
+                        **ref_kw,
                     )
                     break
                 except Exception as g_exc:
                     last_g_exc = g_exc
-                    if mgmuse_api.is_balance_or_rate_error(str(g_exc)):
+                    if prov_mod.is_balance_or_rate_error(str(g_exc)):
                         continue
                     raise
-            if mg_meta is None:
-                raise last_g_exc or RuntimeError("MGMUSE generation failed")
+            if prov_meta is None:
+                raise last_g_exc or RuntimeError(f"{prov_name} generation failed")
+            elapsed_gen = round(time.monotonic() - t_submit0, 1)
 
+            f0_metrics: dict[str, Any] = {}
             if bool(topai_cfg.get("auto_heal_enabled", True)):
                 heal_err = _quick_auto_heal_check(tmp_video, float(target_dur))
                 if heal_err:
+                    _append_quality_stat(runs_dir, {
+                        "story_id": story_id, "idx": idx, "provider": provider, "server": provider, "model": p_model,
+                        "status": "auto_heal_fail", "reason": heal_err, "elapsed_sec": elapsed_gen,
+                    })
                     tmp_video.unlink(missing_ok=True)
-                    _log_ev(f"MGMUSE Auto-Heal ({heal_err}) → đẩy sang hàng đợi dự phòng TopAI.")
-                    return {"status": "infra_error", "provider": "mgmuse", "error": f"Auto-Heal: {heal_err}"}
-                if bool(mgmuse_cfg.get("frame0_fidelity_gate_enabled", True)):
-                    f0_err = _check_frame0_fidelity(img_path, tmp_video)
+                    _log_ev(f"{prov_name} Auto-Heal ({heal_err}) → đẩy sang hàng đợi dự phòng.")
+                    return {"status": "infra_error", "provider": provider, "error": f"Auto-Heal: {heal_err}"}
+                if bool(prov_cfg.get("frame0_fidelity_gate_enabled", True)):
+                    f0_err, f0_metrics = _measure_frame0_fidelity(img_path, tmp_video)
                     if f0_err:
+                        _append_quality_stat(runs_dir, {
+                            "story_id": story_id, "idx": idx, "provider": provider, "server": provider, "model": p_model,
+                            "status": "frame0_fail", "reason": f0_err, "elapsed_sec": elapsed_gen, **f0_metrics,
+                        })
                         tmp_video.unlink(missing_ok=True)
-                        _log_ev(f"MGMUSE Frame-0 Gate ({f0_err}) → đẩy thẳng sang TopAI (First-Frame Lock, giữ nguyên prompt gốc).")
-                        return {"status": "frame0_drift", "provider": "mgmuse", "error": f"Frame-0 Gate: {f0_err}"}
+                        _log_ev(f"{prov_name} Frame-0 Gate ({f0_err}) → đẩy thẳng sang TopAI (First-Frame Lock, giữ nguyên prompt gốc).")
+                        return {"status": "frame0_drift", "provider": provider, "error": f"Frame-0 Gate: {f0_err}"}
 
+            q_info = {
+                "provider": provider,
+                "server": provider,
+                "model": p_model,
+                "elapsed_sec": elapsed_gen,
+                "size_mb": round(tmp_video.stat().st_size / 1_000_000.0, 2) if tmp_video.exists() else None,
+                **f0_metrics,
+            }
+            _append_quality_stat(runs_dir, {"story_id": story_id, "idx": idx, "status": "pass", **q_info})
             if use_adjust_note:
-                _log_ev(f"Thành công với MGMUSE ({mg_model}) [đã thêm PROMPT_ADJUST_NOTE].")
-            res = _save_done(tmp_video, mg_display, mg_label, mg_meta, is_top=True)
-            _reset_shared_server_strikes(runs_dir, "mgmuse")
+                _log_ev(f"Thành công với {prov_name} ({p_model}) [đã thêm PROMPT_ADJUST_NOTE].")
+            res = _save_done(tmp_video, p_display, p_label, prov_meta, is_top=True, quality_metrics=q_info)
+            _reset_shared_server_strikes(runs_dir, provider)
             return res
         except Exception as exc:
             tmp_video.unlink(missing_ok=True)
             err_s = str(exc)
-            _log_ev(f"MGMUSE ({mg_model}) lỗi{' [Pass 2]' if use_adjust_note else ''}: {err_s[:220]}")
-            if not mgmuse_api.is_content_policy_error(err_s) and mgmuse_api.is_balance_or_rate_error(err_s) and "429" not in err_s:
-                cd_sec = int(mgmuse_cfg.get("cooldown_seconds", 600))
-                _mark_shared_server_cooldown(runs_dir, "mgmuse", None, err_s, cooldown_schedule_sec=[cd_sec])
-                return {"status": "provider_cooldown", "provider": "mgmuse", "error": err_s}
-            if mgmuse_api.is_content_policy_error(err_s) or is_prompt_or_image_rejection(err_s):
-                return {"status": "policy_error", "provider": "mgmuse", "error": err_s}
-            return {"status": "infra_error", "provider": "mgmuse", "error": err_s}
+            _log_ev(f"{prov_name} ({p_model}) lỗi{' [Pass 2]' if use_adjust_note else ''}: {err_s[:220]}")
+            should_cd = (
+                prov_mod.is_balance_or_plan_error(err_s)
+                if is_fm
+                else (not prov_mod.is_content_policy_error(err_s) and prov_mod.is_balance_or_rate_error(err_s) and "429" not in err_s)
+            )
+            if should_cd:
+                cd_sec = int(prov_cfg.get("cooldown_seconds", 600))
+                _mark_shared_server_cooldown(runs_dir, provider, None, err_s, cooldown_schedule_sec=[cd_sec])
+                return {"status": "provider_cooldown", "provider": provider, "error": err_s}
+            if prov_mod.is_content_policy_error(err_s) or is_prompt_or_image_rejection(err_s):
+                return {"status": "policy_error", "provider": provider, "error": err_s}
+            return {"status": "infra_error", "provider": provider, "error": err_s}
 
-    # === PROVIDER 2: TOPAI (SV59 primary; SV62 K1 HD emergency only when SV59 unavailable) ===
+    # === PROVIDER 2: TOPAI (weighted SV59/SV58/SV58HD primary load-balancing; SV62 K1 HD emergency only) ===
     if not topai_key_ring:
         return {"status": "provider_cooldown", "provider": "topai", "error": "No TopAI API key configured"}
 
@@ -2351,7 +2537,7 @@ def execute_single_clip_task(
     ]
     max_price = int(topai_cfg.get("fallback_max_price_vnd", 1500))
     eff_max_wait = int(topai_cfg.get("generation_max_wait_seconds", 1800))
-    eff_q_wait = int(topai_cfg.get("queued_max_wait_seconds", 240))
+    eff_q_wait = int(topai_cfg.get("queued_max_wait_seconds", 360))
     offset = (story_num + v_num) % len(topai_key_ring)
     k_order = topai_key_ring[offset:] + topai_key_ring[:offset]
 
@@ -2377,6 +2563,28 @@ def execute_single_clip_task(
     if not usable_tiers:
         return {"status": "provider_cooldown", "provider": "topai", "error": "All TopAI tiers unavailable/cooling down"}
 
+    # Weighted smooth round-robin across top N primary servers (e.g. SV59/SV58/SV58HD), keeping SV62 last;
+    # for Frame-0 drift rescues (prefer_strict_frame0=True), keep chain[0] (SV59) first.
+    lb_n = int(spec.get("load_balance_primary_tiers") or 1)
+    if lb_n > 1 and not prefer_strict_frame0:
+        n_pri = min(lb_n, len(usable_tiers))
+        if n_pri > 1:
+            pri = usable_tiers[:n_pri]
+            rest = usable_tiers[n_pri:]
+            weights = [max(1, int(t.get("weight", 1))) for t, _ in pri]
+            total_w = sum(weights)
+            cur_w = [0] * n_pri
+            sched: list[int] = []
+            for _ in range(min(100, total_w)):
+                for i in range(n_pri):
+                    cur_w[i] += weights[i]
+                best_i = max(range(n_pri), key=lambda i: (cur_w[i], -i))
+                cur_w[best_i] -= total_w
+                sched.append(best_i)
+            slot_seed = topai_worker_slot if topai_worker_slot is not None else (story_num * 10 + v_num)
+            chosen_i = sched[abs(int(slot_seed)) % len(sched)] if sched else 0
+            usable_tiers = [pri[chosen_i]] + [p for i, p in enumerate(pri) if i != chosen_i] + rest
+
     # Upload Frame-0 image once per (story_id, idx)
     cache_key = (story_id, idx)
     image_url = None
@@ -2384,16 +2592,28 @@ def execute_single_clip_task(
         with upload_cache_lock:
             image_url = topai_upload_cache.get(cache_key)
     if not image_url:
-        try:
-            image_url = upload_image(k_order[0], img_path)
-            if topai_upload_cache is not None and upload_cache_lock is not None:
-                with upload_cache_lock:
-                    topai_upload_cache[cache_key] = image_url
-        except Exception as exc:
-            return {"status": "infra_error", "provider": "topai", "error": f"TopAI image upload failed: {exc}"}
+        last_up_exc: Exception | None = None
+        for k_c in k_order:
+            try:
+                image_url = upload_image(k_c, img_path)
+                break
+            except Exception as exc:
+                last_up_exc = exc
+                if _is_key_balance_or_rate_error(str(exc)):
+                    continue
+                break
+        if not image_url:
+            return {"status": "infra_error", "provider": "topai", "error": f"TopAI image upload failed: {last_up_exc}"}
+        if topai_upload_cache is not None and upload_cache_lock is not None:
+            with upload_cache_lock:
+                topai_upload_cache[cache_key] = image_url
 
-    # Try first healthy tier (SV59); only try emergency SV62 K1 if SV59 hits quota/maintenance/stall
+    # Try healthy tiers in order; on policy rejection or quota/unavailable/frame0_gate, continue to remaining tiers
+    # so every TopAI server (SV59 / SV58 / SV58-HD / SV62 K1) gets a chance before returning policy_error.
     last_err = ""
+    saw_policy_any = False
+    saw_frame0_any = False
+    cross_fb = bool(spec.get("cross_model_fallback_before_prompt_adjust", True))
     for tier, m_obj in usable_tiers:
         mid = tier["model"]
         srv = str(m_obj.get("server_id") or tier.get("server", ""))
@@ -2402,6 +2622,7 @@ def execute_single_clip_task(
         label = f"{disp} ({mid} · {srv})"
         payload = build_model_payload(mid, srv, prompt, image_url, duration=target_dur)
         try:
+            t_submit0 = time.monotonic()
             meta = None
             last_k_exc: Exception | None = None
             for k_c in k_order:
@@ -2415,18 +2636,45 @@ def execute_single_clip_task(
                     raise
             if meta is None:
                 raise last_k_exc or RuntimeError("TopAI generation failed")
+            elapsed_gen = round(time.monotonic() - t_submit0, 1)
 
+            f0_metrics: dict[str, Any] = {}
             if bool(topai_cfg.get("auto_heal_enabled", True)):
                 heal_err = _quick_auto_heal_check(tmp_video, float(target_dur))
                 if heal_err:
+                    _append_quality_stat(runs_dir, {
+                        "story_id": story_id, "idx": idx, "provider": "topai", "server": srv, "model": mid,
+                        "status": "auto_heal_fail", "reason": heal_err, "elapsed_sec": elapsed_gen,
+                    })
                     tmp_video.unlink(missing_ok=True)
                     _log_ev(f"TopAI {srv.upper()} Auto-Heal ({heal_err}).")
                     last_err = f"Auto-Heal ({srv.upper()}): {heal_err}"
                     return {"status": "infra_error", "provider": "topai", "error": last_err}
+                if bool(tier.get("frame0_gate", False)):
+                    f0_err, f0_metrics = _measure_frame0_fidelity(img_path, tmp_video)
+                    if f0_err:
+                        _append_quality_stat(runs_dir, {
+                            "story_id": story_id, "idx": idx, "provider": "topai", "server": srv, "model": mid,
+                            "status": "frame0_fail", "reason": f0_err, "elapsed_sec": elapsed_gen, **f0_metrics,
+                        })
+                        tmp_video.unlink(missing_ok=True)
+                        _log_ev(f"TopAI {srv.upper()} Frame-0 Gate ({f0_err}) → thử server tiếp theo.")
+                        last_err = f"Frame-0 Gate ({srv.upper()}): {f0_err}"
+                        saw_frame0_any = True
+                        continue
 
+            q_info = {
+                "provider": "topai",
+                "server": srv,
+                "model": mid,
+                "elapsed_sec": elapsed_gen,
+                "size_mb": round(tmp_video.stat().st_size / 1_000_000.0, 2) if tmp_video.exists() else None,
+                **f0_metrics,
+            }
+            _append_quality_stat(runs_dir, {"story_id": story_id, "idx": idx, "status": "pass", **q_info})
             if use_adjust_note:
                 _log_ev(f"Thành công với {srv.upper()} ({mid}) [đã thêm PROMPT_ADJUST_NOTE].")
-            res = _save_done(tmp_video, disp, label, meta, is_top=(mid == chain[0]["model"]))
+            res = _save_done(tmp_video, disp, label, meta, is_top=(mid == chain[0]["model"]), quality_metrics=q_info)
             _reset_shared_server_strikes(runs_dir, mid)
             return res
         except Exception as exc:
@@ -2437,11 +2685,18 @@ def execute_single_clip_task(
             if _is_quota_or_unavailable_error(err_s):
                 reopen = _extract_reopen_at(err_s)
                 _mark_shared_server_cooldown(runs_dir, mid, reopen, err_s, cooldown_schedule_sec=stall_sched)
-                continue  # try emergency rescue tier (SV62 K1) if available
+                continue  # try next server tier
             if is_prompt_or_image_rejection(err_s) or mgmuse_api.is_content_policy_error(err_s):
+                saw_policy_any = True
+                if cross_fb:
+                    continue  # try remaining TopAI servers (SV59/SV58/SV58-HD/SV62) before declaring TopAI policy fail
                 return {"status": "policy_error", "provider": "topai", "error": last_err}
             return {"status": "infra_error", "provider": "topai", "error": last_err}
 
+    if saw_policy_any:
+        return {"status": "policy_error", "provider": "topai", "error": last_err or "All TopAI tiers rejected by content policy"}
+    if saw_frame0_any:
+        return {"status": "infra_error", "provider": "topai", "error": last_err or "All TopAI tiers failed Frame-0 gate"}
     return {"status": "provider_cooldown", "provider": "topai", "error": last_err or "TopAI tiers exhausted"}
 
 

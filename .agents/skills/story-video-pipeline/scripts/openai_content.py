@@ -899,7 +899,9 @@ def cmd_generate_scripts(args: argparse.Namespace) -> int:
                     target_note = f"scripts {bad_ids or missing_idx}" if (bad_ids or missing_idx) else "all affected scripts"
                     req_bits.append(
                         f"Fix {target_note} (issues: {json.dumps(bad, ensure_ascii=False)}).{cliff_note}{div_note} "
-                        "Output ONLY the revised ```text blocks (`SCRIPT XX`)."
+                        "Output the revised ```text blocks (`SCRIPT XX`). "
+                        "CRITICAL: If you change which characters are visibly present in Frame 0 / SCENE ANCHOR (or swap positions/genders), "
+                        "you MUST ALSO output the updated matching keys inside ONE ```json IMAGE_PROMPTS_JSON block so Frame-0 images stay 1:1 synced with the scripts."
                     )
                 if bad_img_ids or img_issues:
                     req_bits.append(

@@ -35,6 +35,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import flowsmuse_api  # noqa: E402
 import mgmuse_api  # noqa: E402
 import pipeline_manager as pm  # noqa: E402
 import topai_api  # noqa: E402
@@ -115,16 +116,19 @@ class ClipTask:
     idx: str
     pass_idx: int = 0
     tried_mgmuse: bool = False
+    tried_flowsmuse: bool = False
     tried_topai: bool = False
     saw_mgmuse_policy: bool = False
+    saw_flowsmuse_policy: bool = False
     saw_topai_policy: bool = False
     mgmuse_frame0_blocked: bool = False
+    flowsmuse_frame0_blocked: bool = False
     infra_retries: int = 0
     errors: list[str] = dataclasses.field(default_factory=list)
 
 
 class GlobalVideoPool:
-    """Thread-safe Hybrid Global Video Pool (12 MGMUSE Priority Workers + K TopAI SV59 Workers)."""
+    """Thread-safe Hybrid Global Video Pool (MGMUSE + MuseFlows Priority Workers + TopAI SV59 Overflow/Rescue)."""
 
     def __init__(
         self,
@@ -133,6 +137,7 @@ class GlobalVideoPool:
         *,
         mode: str = "15s",
         mgmuse_workers: int = 12,
+        flowsmuse_workers: int = 10,
         topai_workers: int = 8,
         buffer_sem: threading.Semaphore | None = None,
         on_story_finalized: Any = None,
@@ -143,16 +148,21 @@ class GlobalVideoPool:
         self.mode = mode
         self.mgmuse_enabled = mgmuse_api.is_mgmuse_enabled(cfg)
         self.mgmuse_keys = mgmuse_api.load_mgmuse_api_keys() if self.mgmuse_enabled else []
+        self.flowsmuse_enabled = flowsmuse_api.is_flowsmuse_enabled(cfg)
+        self.flowsmuse_keys = flowsmuse_api.load_flowsmuse_api_keys() if self.flowsmuse_enabled else []
         try:
             self.topai_keys = topai_api.load_api_keys()
         except Exception:
             self.topai_keys = []
 
         self.mgmuse_workers = max(0, int(mgmuse_workers)) if self.mgmuse_keys else 0
+        self.flowsmuse_workers = max(0, int(flowsmuse_workers)) if self.flowsmuse_keys else 0
         self.topai_overflow_workers = max(0, int(topai_workers)) if self.topai_keys else 0
-        # Even in economy mode (topai_workers=0), keep 2 fallback-only threads to rescue MGMUSE failures
-        self.topai_fallback_only_workers = 2 if (self.topai_overflow_workers == 0 and self.topai_keys and self.mgmuse_workers > 0) else 0
-        if self.mgmuse_workers == 0 and self.topai_overflow_workers == 0 and self.topai_keys:
+        # Even in economy mode (topai_workers=0), keep 2 fallback-only threads to rescue cheap-tier failures
+        self.topai_fallback_only_workers = (
+            2 if (self.topai_overflow_workers == 0 and self.topai_keys and (self.mgmuse_workers + self.flowsmuse_workers) > 0) else 0
+        )
+        if self.mgmuse_workers == 0 and self.flowsmuse_workers == 0 and self.topai_overflow_workers == 0 and self.topai_keys:
             self.topai_overflow_workers = 8
 
         self.buffer_sem = buffer_sem
@@ -161,11 +171,13 @@ class GlobalVideoPool:
 
         self.cv = threading.Condition()
         self.mgmuse_retry_q: collections.deque[ClipTask] = collections.deque()
+        self.flowsmuse_retry_q: collections.deque[ClipTask] = collections.deque()
         self.main_q: collections.deque[ClipTask] = collections.deque()
         self.topai_q: collections.deque[ClipTask] = collections.deque()
 
         self.in_flight = 0
         self.mgmuse_active = 0
+        self.flowsmuse_active = 0
         self.topai_active = 0
         self.producer_done = False
 
@@ -177,6 +189,7 @@ class GlobalVideoPool:
         self.no_buffer_release_stories: set[str] = set()
 
         self.mgmuse_upload_cache: dict[tuple[str, str, str], str] = {}
+        self.flowsmuse_upload_cache: dict[tuple[str, str, str], str] = {}
         self.topai_upload_cache: dict[tuple[str, str], str] = {}
         self.upload_cache_lock = threading.Lock()
         self.topai_models_cache: list[dict[str, Any]] | None = None
@@ -188,6 +201,7 @@ class GlobalVideoPool:
             "clips_done": 0,
             "clips_failed": 0,
             "mgmuse_done": 0,
+            "flowsmuse_done": 0,
             "topai_done": 0,
             "stories_finalized": 0,
         }
@@ -207,13 +221,22 @@ class GlobalVideoPool:
             return self.topai_models_cache
 
     def _is_mgmuse_in_cooldown(self) -> bool:
-        if not self.mgmuse_keys:
+        if not self.mgmuse_keys or self.mgmuse_workers <= 0:
             return True
         return "mgmuse" in topai_api._load_shared_server_health(self.runs_dir)
 
+    def _is_flowsmuse_in_cooldown(self) -> bool:
+        if not self.flowsmuse_keys or self.flowsmuse_workers <= 0:
+            return True
+        return "flowsmuse" in topai_api._load_shared_server_health(self.runs_dir)
+
     def start(self) -> None:
         for i in range(self.mgmuse_workers):
-            t = threading.Thread(target=self._mgmuse_worker_loop, args=(i + 1,), daemon=True, name=f"mgmuse-{i+1:02d}")
+            t = threading.Thread(target=self._cheap_worker_loop, args=("mgmuse", i + 1), daemon=True, name=f"mgmuse-{i+1:02d}")
+            self._threads.append(t)
+            t.start()
+        for i in range(self.flowsmuse_workers):
+            t = threading.Thread(target=self._cheap_worker_loop, args=("flowsmuse", i + 1), daemon=True, name=f"flowsmuse-{i+1:02d}")
             self._threads.append(t)
             t.start()
         for i in range(self.topai_overflow_workers):
@@ -225,7 +248,7 @@ class GlobalVideoPool:
             self._threads.append(t)
             t.start()
         _log(
-            f"[VideoPool] Started: {self.mgmuse_workers} MGMUSE priority workers + "
+            f"[VideoPool] Started: {self.mgmuse_workers} MGMUSE + {self.flowsmuse_workers} MuseFlows priority workers + "
             f"{self.topai_overflow_workers} TopAI SV59 hybrid workers "
             f"(+{self.topai_fallback_only_workers} fallback-only)"
         )
@@ -274,7 +297,7 @@ class GlobalVideoPool:
         else:
             _log(
                 f"[VideoPool] Enqueued {story_id}: {len(pending)} clips "
-                f"(queue={len(self.main_q) + len(self.mgmuse_retry_q) + len(self.topai_q)})"
+                f"(queue={len(self.main_q) + len(self.mgmuse_retry_q) + len(self.flowsmuse_retry_q) + len(self.topai_q)})"
             )
         return len(pending)
 
@@ -292,9 +315,11 @@ class GlobalVideoPool:
             return {
                 **self.stats,
                 "mgmuse_active": self.mgmuse_active,
+                "flowsmuse_active": self.flowsmuse_active,
                 "topai_active": self.topai_active,
                 "queue_main": len(self.main_q),
                 "queue_mgmuse_retry": len(self.mgmuse_retry_q),
+                "queue_flowsmuse_retry": len(self.flowsmuse_retry_q),
                 "queue_topai_fallback": len(self.topai_q),
                 "in_flight": self.in_flight,
             }
@@ -304,6 +329,7 @@ class GlobalVideoPool:
             self.producer_done
             and self.in_flight == 0
             and not self.mgmuse_retry_q
+            and not self.flowsmuse_retry_q
             and not self.main_q
             and not self.topai_q
         )
@@ -333,6 +359,8 @@ class GlobalVideoPool:
                 self.story_done_clips[sid] = self.story_done_clips.get(sid, 0) + 1
                 if provider == "mgmuse":
                     self.stats["mgmuse_done"] += 1
+                elif provider == "flowsmuse":
+                    self.stats["flowsmuse_done"] += 1
                 else:
                     self.stats["topai_done"] += 1
             else:
@@ -374,71 +402,95 @@ class GlobalVideoPool:
         if err:
             task.errors.append(f"{provider}[p{task.pass_idx}]: {err[:160]}")
 
-        has_topai = bool(self.topai_keys)
-        has_mgmuse = bool(self.mgmuse_keys) and not self._is_mgmuse_in_cooldown()
+        has_topai = bool(self.topai_keys) and (self.topai_overflow_workers + self.topai_fallback_only_workers) > 0
+        has_mgmuse = not self._is_mgmuse_in_cooldown()
+        has_flowsmuse = not self._is_flowsmuse_in_cooldown()
 
-        # Exact 2-tier state machine with Frame-0 Fidelity Gate + strict policy-only PROMPT_ADJUST_NOTE:
-        #   - Pass 0 (original): MGMUSE -> TopAI SV59 (SV62 K1 emergency)
-        #   - MGMUSE frame0_drift (dropped image or modesty-repainted outfit): lock clip off MGMUSE and route
-        #     immediately to TopAI (First-Frame Lock) with ORIGINAL prompt (no PROMPT_ADJUST_NOTE).
-        #   - Pure infra_error (short_duration / stalled / busy / timeout): NEVER append PROMPT_ADJUST_NOTE;
-        #     retry at Pass 0 up to 2 extra infra rounds.
-        #   - Pass 1 (PROMPT_ADJUST_NOTE): ONLY when an actual content/policy rejection occurred and TopAI Pass 0
-        #     also rejected (or no other Pass-0 tier exists).
-        if provider == "mgmuse":
+        def _enqueue_cheap_locked(t: ClipTask, pref: str | None = None) -> bool:
+            """Route task to an eligible cheap tier (mgmuse / flowsmuse), honoring frame0 blocks and tried flags."""
+            order = ["flowsmuse", "mgmuse"] if pref == "flowsmuse" else ["mgmuse", "flowsmuse"]
+            for p in order:
+                if p == "mgmuse" and has_mgmuse and not t.tried_mgmuse and not t.mgmuse_frame0_blocked:
+                    (self.mgmuse_retry_q if t.pass_idx > 0 or t.tried_flowsmuse or t.tried_topai else self.main_q).append(t)
+                    return True
+                if p == "flowsmuse" and has_flowsmuse and not t.tried_flowsmuse and not t.flowsmuse_frame0_blocked:
+                    self.flowsmuse_retry_q.append(t)
+                    return True
+            return False
+
+        # 3-tier routing (MGMUSE 170d <-> MuseFlows ~160-187d -> TopAI SV59 304d / SV62 K1):
+        #   - Pass 0 (original): cheap tiers first; Frame-0 drift skips directly to TopAI First-Frame Lock.
+        #   - Pure infra_error: retry at Pass 0 (up to 2 extra rounds) without appending PROMPT_ADJUST_NOTE.
+        #   - Pass 1 (PROMPT_ADJUST_NOTE): ONLY when an actual policy_error happened.
+        if provider in ("mgmuse", "flowsmuse"):
+            is_fm = provider == "flowsmuse"
+            peer_pref = "mgmuse" if is_fm else "flowsmuse"
             if status == "provider_cooldown":
                 with self.cv:
-                    if has_topai:
+                    if _enqueue_cheap_locked(task, pref=peer_pref):
+                        pass
+                    elif has_topai:
                         self.topai_q.append(task)
                     else:
                         self.main_q.append(task)
                     self.cv.notify_all()
                 return
 
-            task.tried_mgmuse = True
-            if status == "policy_error":
-                task.saw_mgmuse_policy = True
-            elif status == "frame0_drift":
-                task.mgmuse_frame0_blocked = True
+            if is_fm:
+                task.tried_flowsmuse = True
+                if status == "policy_error":
+                    task.saw_flowsmuse_policy = True
+                elif status == "frame0_drift":
+                    task.flowsmuse_frame0_blocked = True
+            else:
+                task.tried_mgmuse = True
+                if status == "policy_error":
+                    task.saw_mgmuse_policy = True
+                elif status == "frame0_drift":
+                    task.mgmuse_frame0_blocked = True
 
-            if not task.tried_topai and has_topai:
+            # Frame-0 drift goes directly to TopAI First-Frame Lock if available
+            if status == "frame0_drift" and not task.tried_topai and has_topai:
                 with self.cv:
                     self.topai_q.append(task)
                     self.cv.notify_all()
                 return
 
-            if task.pass_idx == 0:
-                if task.saw_mgmuse_policy or task.saw_topai_policy:
-                    task.pass_idx = 1
-                    task.tried_mgmuse = False
-                    task.tried_topai = False
-                    with self.cv:
-                        if has_topai and task.mgmuse_frame0_blocked:
-                            self.topai_q.append(task)
-                        else:
-                            self.mgmuse_retry_q.append(task)
-                        self.cv.notify_all()
+            with self.cv:
+                if _enqueue_cheap_locked(task, pref=peer_pref):
+                    self.cv.notify_all()
                     return
-                if task.infra_retries < 2:
-                    task.infra_retries += 1
-                    task.tried_mgmuse = task.mgmuse_frame0_blocked
-                    task.tried_topai = False
-                    with self.cv:
-                        if has_topai and task.mgmuse_frame0_blocked:
-                            self.topai_q.append(task)
-                        else:
-                            self.main_q.append(task)
-                        self.cv.notify_all()
+                if not task.tried_topai and has_topai:
+                    self.topai_q.append(task)
+                    self.cv.notify_all()
                     return
+
+                if task.pass_idx == 0:
+                    if task.saw_mgmuse_policy or task.saw_flowsmuse_policy or task.saw_topai_policy:
+                        task.pass_idx = 1
+                        task.tried_mgmuse = task.mgmuse_frame0_blocked
+                        task.tried_flowsmuse = task.flowsmuse_frame0_blocked
+                        task.tried_topai = False
+                        if not _enqueue_cheap_locked(task, pref=provider) and has_topai:
+                            self.topai_q.append(task)
+                        self.cv.notify_all()
+                        return
+                    if task.infra_retries < 2:
+                        task.infra_retries += 1
+                        task.tried_mgmuse = task.mgmuse_frame0_blocked
+                        task.tried_flowsmuse = task.flowsmuse_frame0_blocked
+                        task.tried_topai = False
+                        if not _enqueue_cheap_locked(task, pref="mgmuse") and has_topai:
+                            self.topai_q.append(task)
+                        self.cv.notify_all()
+                        return
             self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
             return
 
         # provider == "topai"
         if status == "provider_cooldown":
             with self.cv:
-                if has_mgmuse and not task.tried_mgmuse and not task.mgmuse_frame0_blocked:
-                    (self.mgmuse_retry_q if task.pass_idx > 0 else self.main_q).append(task)
-                else:
+                if not _enqueue_cheap_locked(task, pref="mgmuse"):
                     self.topai_q.append(task)
                 self.cv.notify_all()
             return
@@ -448,42 +500,32 @@ class GlobalVideoPool:
             task.saw_topai_policy = True
 
         if task.pass_idx == 0:
-            # If clip ran on TopAI via overflow and hit infra_error (not policy), give MGMUSE Pass 0 a chance
-            # (unless MGMUSE already failed Frame-0 Gate on this clip).
-            if status == "infra_error" and not task.tried_mgmuse and not task.mgmuse_frame0_blocked and has_mgmuse:
+            if status == "infra_error":
                 with self.cv:
-                    self.main_q.append(task)
-                    self.cv.notify_all()
-                return
+                    if _enqueue_cheap_locked(task, pref="mgmuse"):
+                        self.cv.notify_all()
+                        return
 
-            # ONLY escalate to Pass 1 (PROMPT_ADJUST_NOTE) when a real policy_error happened!
-            if task.saw_topai_policy:
+            if task.saw_topai_policy or task.saw_mgmuse_policy or task.saw_flowsmuse_policy:
                 task.pass_idx = 1
                 task.tried_mgmuse = task.mgmuse_frame0_blocked
+                task.tried_flowsmuse = task.flowsmuse_frame0_blocked
                 task.tried_topai = False
                 with self.cv:
-                    if has_mgmuse and not task.mgmuse_frame0_blocked:
-                        self.mgmuse_retry_q.append(task)
-                    else:
+                    if not _enqueue_cheap_locked(task, pref="mgmuse"):
                         self.topai_q.append(task)
                     self.cv.notify_all()
                 return
 
-            # Pure infra_error on both tiers (or TopAI infra after MGMUSE frame0_drift/policy):
-            # retry at Pass 0 WITHOUT appending PROMPT_ADJUST_NOTE!
             if task.infra_retries < 2:
                 task.infra_retries += 1
                 task.tried_topai = False
-                if task.mgmuse_frame0_blocked or task.saw_mgmuse_policy:
-                    with self.cv:
-                        self.topai_q.append(task)
-                        self.cv.notify_all()
-                    return
-                task.tried_mgmuse = False
+                task.tried_mgmuse = task.mgmuse_frame0_blocked
+                task.tried_flowsmuse = task.flowsmuse_frame0_blocked
                 with self.cv:
-                    if has_mgmuse:
-                        self.main_q.append(task)
-                    else:
+                    if task.mgmuse_frame0_blocked and task.flowsmuse_frame0_blocked:
+                        self.topai_q.append(task)
+                    elif not _enqueue_cheap_locked(task, pref="mgmuse"):
                         self.topai_q.append(task)
                     self.cv.notify_all()
                 return
@@ -492,34 +534,50 @@ class GlobalVideoPool:
             return
 
         # pass_idx == 1 on TopAI failed
-        if not task.tried_mgmuse and not task.mgmuse_frame0_blocked and has_mgmuse:
-            with self.cv:
-                self.mgmuse_retry_q.append(task)
+        with self.cv:
+            if _enqueue_cheap_locked(task, pref="mgmuse"):
                 self.cv.notify_all()
-            return
+                return
         self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
 
-    def _mgmuse_worker_loop(self, worker_id: int) -> None:
+    def _cheap_worker_loop(self, provider: str, worker_id: int) -> None:
+        is_fm = provider == "flowsmuse"
+        retry_q = self.flowsmuse_retry_q if is_fm else self.mgmuse_retry_q
+        blocked_attr = "flowsmuse_frame0_blocked" if is_fm else "mgmuse_frame0_blocked"
+        tried_attr = "tried_flowsmuse" if is_fm else "tried_mgmuse"
+        is_cd = self._is_flowsmuse_in_cooldown if is_fm else self._is_mgmuse_in_cooldown
+
         while True:
             task: ClipTask | None = None
             with self.cv:
                 while True:
-                    if self.stop_event.is_set() and not self.mgmuse_retry_q and not self.main_q:
+                    if self.stop_event.is_set() and not retry_q and not self.main_q:
                         return
                     if self._all_work_finished_locked():
                         return
-                    if self._is_mgmuse_in_cooldown():
+                    if is_cd():
                         self.cv.wait(timeout=15.0)
                         continue
-                    if self.mgmuse_retry_q:
-                        task = self.mgmuse_retry_q.popleft()
+                    if retry_q:
+                        task = retry_q.popleft()
                         break
                     if self.main_q:
+                        cand = self.main_q[0]
+                        if (getattr(cand, blocked_attr) or getattr(cand, tried_attr)) and len(self.main_q) == 1:
+                            if not is_fm and not self._is_flowsmuse_in_cooldown():
+                                self.cv.wait(timeout=1.0)
+                                continue
+                            if is_fm and not self._is_mgmuse_in_cooldown():
+                                self.cv.wait(timeout=1.0)
+                                continue
                         task = self.main_q.popleft()
                         break
                     self.cv.wait(timeout=2.0)
                 self.in_flight += 1
-                self.mgmuse_active += 1
+                if is_fm:
+                    self.flowsmuse_active += 1
+                else:
+                    self.mgmuse_active += 1
 
             try:
                 res = topai_api.execute_single_clip_task(
@@ -527,26 +585,32 @@ class GlobalVideoPool:
                     self.runs_dir,
                     task.story_id,
                     task.idx,
-                    provider="mgmuse",
+                    provider=provider,
                     use_adjust_note=(task.pass_idx > 0),
                     mode=self.mode,
                     story_lock=self.story_locks[task.story_id],
                     topai_key_ring=self.topai_keys,
                     mgmuse_keys=self.mgmuse_keys,
+                    flowsmuse_keys=self.flowsmuse_keys,
                     mgmuse_upload_cache=self.mgmuse_upload_cache,
+                    flowsmuse_upload_cache=self.flowsmuse_upload_cache,
                     topai_upload_cache=self.topai_upload_cache,
                     upload_cache_lock=self.upload_cache_lock,
-                    mgmuse_worker_slot=worker_id - 1,
+                    mgmuse_worker_slot=(worker_id - 1) if not is_fm else None,
+                    flowsmuse_worker_slot=(worker_id - 1) if is_fm else None,
                 )
             except Exception as exc:
-                res = {"status": "infra_error", "provider": "mgmuse", "error": str(exc)}
+                res = {"status": "infra_error", "provider": provider, "error": str(exc)}
             finally:
                 with self.cv:
                     self.in_flight -= 1
-                    self.mgmuse_active -= 1
+                    if is_fm:
+                        self.flowsmuse_active -= 1
+                    else:
+                        self.mgmuse_active -= 1
                     self.cv.notify_all()
 
-            self._handle_result(task, "mgmuse", res)
+            self._handle_result(task, provider, res)
 
     def _topai_worker_loop(self, worker_id: int, allow_overflow: bool) -> None:
         while True:
@@ -560,15 +624,20 @@ class GlobalVideoPool:
                     if self.topai_q:
                         task = self.topai_q.popleft()
                         break
-                    # Hybrid overflow: pull from main_q ONLY when main_q has more than mgmuse_workers clips
-                    # (tail-conservation guard ensures the last <=12 clips render on MGMUSE 170d!)
-                    # OR when MGMUSE is disabled / cooling down.
-                    mg_down = self.mgmuse_workers == 0 or self._is_mgmuse_in_cooldown()
-                    if allow_overflow and self.main_q and (mg_down or len(self.main_q) > self.mgmuse_workers):
+                    # Hybrid overflow: pull from main_q ONLY when main_q exceeds cheap active worker capacity
+                    # (tail-conservation guard keeps the last <= cheap_cap clips on MGMUSE/MuseFlows ~160-187d)
+                    cheap_cap = (
+                        (0 if self._is_mgmuse_in_cooldown() else self.mgmuse_workers)
+                        + (0 if self._is_flowsmuse_in_cooldown() else self.flowsmuse_workers)
+                    )
+                    if allow_overflow and self.main_q and (cheap_cap == 0 or len(self.main_q) > cheap_cap):
                         task = self.main_q.popleft()
                         break
-                    if allow_overflow and self.mgmuse_retry_q and mg_down:
+                    if allow_overflow and self.mgmuse_retry_q and self._is_mgmuse_in_cooldown():
                         task = self.mgmuse_retry_q.popleft()
+                        break
+                    if allow_overflow and self.flowsmuse_retry_q and self._is_flowsmuse_in_cooldown():
+                        task = self.flowsmuse_retry_q.popleft()
                         break
                     self.cv.wait(timeout=2.0)
                 self.in_flight += 1
@@ -586,11 +655,14 @@ class GlobalVideoPool:
                     story_lock=self.story_locks[task.story_id],
                     topai_key_ring=self.topai_keys,
                     mgmuse_keys=self.mgmuse_keys,
+                    flowsmuse_keys=self.flowsmuse_keys,
                     topai_models_cache=self._get_topai_models(),
                     mgmuse_upload_cache=self.mgmuse_upload_cache,
+                    flowsmuse_upload_cache=self.flowsmuse_upload_cache,
                     topai_upload_cache=self.topai_upload_cache,
                     upload_cache_lock=self.upload_cache_lock,
-                    mgmuse_worker_slot=worker_id - 1,
+                    topai_worker_slot=worker_id - 1,
+                    prefer_strict_frame0=(task.mgmuse_frame0_blocked or task.flowsmuse_frame0_blocked),
                 )
             except Exception as exc:
                 res = {"status": "infra_error", "provider": "topai", "error": str(exc)}
@@ -679,9 +751,9 @@ def _write_batch_reports(
         "",
         f"- Started: `{report['started_at']}` | Updated: `{report['finished_at']}` | Elapsed: `{report['elapsed_sec']}s`",
         f"- Requested: `{report['count']}` | Content Parallel: `{report['parallel']}` | Buffer: `{report.get('buffer_stories', 100)}` | "
-        f"MGMUSE Workers: `{report.get('mgmuse_workers')}` | TopAI SV59 Workers: `{report.get('topai_workers')}`",
+        f"MGMUSE Workers: `{report.get('mgmuse_workers')}` | MuseFlows Workers: `{report.get('flowsmuse_workers', 0)}` | TopAI SV59 Workers: `{report.get('topai_workers')}`",
         f"- Content: **{report['succeeded']}/{report['attempted']} OK** | Videos: **{vp.get('clips_done', 0)}/{vp.get('clips_enqueued', 0)}** "
-        f"(MGMUSE={vp.get('mgmuse_done', 0)}, TopAI={vp.get('topai_done', 0)}, fail={vp.get('clips_failed', 0)})",
+        f"(MGMUSE={vp.get('mgmuse_done', 0)}, MuseFlows={vp.get('flowsmuse_done', 0)}, TopAI={vp.get('topai_done', 0)}, fail={vp.get('clips_failed', 0)})",
         "",
         "| Story ID | Title | Content | Videos | Elapsed | Export Dir |",
         "| --- | --- | --- | ---: | ---: | --- |",
@@ -734,6 +806,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     mode = str(args.mode or topai_cfg.get("default_mode", "15s")).lower()
     buffer_stories = max(1, int(args.buffer if args.buffer is not None else batch_cfg.get("buffer_stories", 100)))
     mgmuse_workers = int(args.mgmuse_workers if args.mgmuse_workers is not None else batch_cfg.get("mgmuse_workers", 12))
+    flowsmuse_workers = int(args.flowsmuse_workers if args.flowsmuse_workers is not None else batch_cfg.get("flowsmuse_workers", 10))
     topai_workers = int(args.topai_workers if args.topai_workers is not None else batch_cfg.get("topai_workers", 8))
     excel_every = max(1, int(batch_cfg.get("excel_sync_every_n_stories", 10)))
 
@@ -771,6 +844,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "parallel": parallel,
             "buffer_stories": buffer_stories,
             "mgmuse_workers": mgmuse_workers if with_video else 0,
+            "flowsmuse_workers": flowsmuse_workers if with_video else 0,
             "topai_workers": topai_workers if with_video else 0,
             "mode": mode,
             "publish": publish,
@@ -809,6 +883,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             runs_dir,
             mode=mode,
             mgmuse_workers=mgmuse_workers,
+            flowsmuse_workers=flowsmuse_workers,
             topai_workers=topai_workers,
             buffer_sem=buffer_sem,
             on_story_finalized=_on_story_finalized,
@@ -938,6 +1013,7 @@ def cmd_drain_videos(args: argparse.Namespace) -> int:
     batch_cfg = cfg.get("batch", {})
     mode = str(args.mode or cfg.get("topai", {}).get("default_mode", "15s")).lower()
     mgmuse_workers = int(args.mgmuse_workers if args.mgmuse_workers is not None else batch_cfg.get("mgmuse_workers", 12))
+    flowsmuse_workers = int(args.flowsmuse_workers if args.flowsmuse_workers is not None else batch_cfg.get("flowsmuse_workers", 10))
     topai_workers = int(args.topai_workers if args.topai_workers is not None else batch_cfg.get("topai_workers", 8))
 
     manifest = pm.load_manifest(runs_dir)
@@ -953,7 +1029,14 @@ def cmd_drain_videos(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": True, "drained": [], "message": "No pending Part-1 stories need videos."}))
         return 0
 
-    pool = GlobalVideoPool(cfg, runs_dir, mode=mode, mgmuse_workers=mgmuse_workers, topai_workers=topai_workers)
+    pool = GlobalVideoPool(
+        cfg,
+        runs_dir,
+        mode=mode,
+        mgmuse_workers=mgmuse_workers,
+        flowsmuse_workers=flowsmuse_workers,
+        topai_workers=topai_workers,
+    )
     pool.start()
     for sid in targets:
         pool.enqueue_story(sid)
@@ -974,7 +1057,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--parallel", type=int, default=None, help="Content Producer concurrency (default from config.json: 6)")
     r.add_argument("--buffer", type=int, default=None, help="Max stories buffered ahead of video pool (default: 100)")
     r.add_argument("--mgmuse-workers", type=int, default=None, help="MGMUSE priority workers (default: 12)")
-    r.add_argument("--topai-workers", type=int, default=None, help="TopAI SV59 hybrid workers (default: 8; 0=MGMUSE-only + fallback)")
+    r.add_argument("--flowsmuse-workers", type=int, default=None, help="MuseFlows priority workers (default: 10)")
+    r.add_argument("--topai-workers", type=int, default=None, help="TopAI SV59 hybrid workers (default: 8; 0=cheap-tiers+fallback)")
     r.add_argument("--mode", choices=["15s"], default="15s", help="Video duration mode (15s)")
     r.add_argument("--no-publish", action="store_true", help="Skip CMS publishing")
     r.add_argument("--no-video", action="store_true", help="Skip video generation (Content Producer only)")
@@ -985,7 +1069,8 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("drain-videos", help="Drain pending Part-1 stories through the Hybrid Global Video Pool")
     d.add_argument("--story-ids", nargs="*", default=None, help="Optional specific story IDs to drain")
     d.add_argument("--mgmuse-workers", type=int, default=None, help="MGMUSE priority workers (default: 12)")
-    d.add_argument("--topai-workers", type=int, default=None, help="TopAI SV59 hybrid workers (default: 8; 0=MGMUSE-only + fallback)")
+    d.add_argument("--flowsmuse-workers", type=int, default=None, help="MuseFlows priority workers (default: 10)")
+    d.add_argument("--topai-workers", type=int, default=None, help="TopAI SV59 hybrid workers (default: 8; 0=cheap-tiers+fallback)")
     d.add_argument("--mode", choices=["15s"], default="15s")
     d.set_defaults(func=cmd_drain_videos)
     return p

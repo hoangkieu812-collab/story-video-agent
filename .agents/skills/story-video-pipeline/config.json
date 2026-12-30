@@ -22,7 +22,8 @@
     "export_images_folder": false,
     "export_check_to_root": false,
     "export_gpt_models_to_root": false,
-    "check_filename": "check.txt"
+    "check_filename": "check.txt",
+    "excel_chunk_size": 200
   },
   "openai": {
     "enabled": true,
@@ -55,6 +56,9 @@
     "default_provider": "topai",
     "parallel_workers": 6,
     "aspect_ratio": "9:16",
+    "queued_max_wait_seconds": 180,
+    "wait_retry_interval_seconds": 45,
+    "wait_max_rounds": 20,
     "build_from_scripts": false,
     "vision_gate_enabled": true,
     "vision_gate_max_retries": 1,
@@ -75,9 +79,14 @@
         "label": "SV3 - GPT Image 2.6 Pro Flare (65d)"
       },
       {
-        "model": "gemini-image",
-        "server": "sv7",
-        "label": "SV7 - Gemini Image (81d)"
+        "model": "gpt-image-2-6-sunburst",
+        "server": "sv66",
+        "label": "SV66 - GPT Image 2.6 Sunburst (39d)"
+      },
+      {
+        "model": "gpt-image-2-6-sunburst-net",
+        "server": "sv71",
+        "label": "SV71 - GPT Image 2.6 Sunburst Net (54d)"
       }
     ],
     "outfit_pool": [
@@ -112,12 +121,30 @@
     "cooldown_seconds": 600,
     "fallback_to_topai": true
   },
+  "flowsmuse": {
+    "enabled": true,
+    "base_url": "https://flowsmuse.nexoratech.com.vn",
+    "model": "muse-video",
+    "label": "MuseFlows - Muse Video 2",
+    "resolution": "720p",
+    "aspect_ratio": "9:16",
+    "jpeg_quality": 90,
+    "upload_concurrency": 4,
+    "max_concurrent_budget": 10,
+    "frame0_fidelity_gate_enabled": true,
+    "generation_max_wait_seconds": 1500,
+    "queued_max_wait_seconds": 480,
+    "cooldown_seconds": 600
+  },
   "batch": {
-    "content_parallel": 6,
+    "content_parallel": 8,
     "buffer_stories": 100,
     "mgmuse_workers": 12,
-    "topai_workers": 8,
-    "excel_sync_every_n_stories": 10
+    "flowsmuse_workers": 10,
+    "topai_workers": 28,
+    "excel_sync_every_n_stories": 10,
+    "no_soften_policy_rows": [72, 131, 177],
+    "no_soften_policy_keywords": ["blindfold", "french maid", "maid costume", "dressed as a maid", "lingerie"]
   },
   "topai": {
     "url": "https://topai.io.vn/tools/studio-video-ai",
@@ -128,7 +155,7 @@
     "error_cooldown_seconds": 1200,
     "fallback_max_price_vnd": 1500,
     "priority_recheck_interval_seconds": 3600,
-    "queued_max_wait_seconds": 240,
+    "queued_max_wait_seconds": 360,
     "server_stall_cooldown_seconds": 3600,
     "server_stall_cooldown_schedule_seconds": [3600, 7200, 10800],
     "soft_story_video_timeout_seconds": 0,
@@ -141,16 +168,34 @@
       "15s": {
         "duration_seconds": 15,
         "cross_model_fallback_before_prompt_adjust": true,
+        "load_balance_primary_tiers": 3,
         "model_chain": [
           {
             "model": "muse-video-8",
             "server": "sv59",
-            "label": "SV59 - Muse Video 2"
+            "label": "SV59 - Muse Video 2",
+            "weight": 45,
+            "frame0_gate": true
+          },
+          {
+            "model": "muse-video-7",
+            "server": "sv58",
+            "label": "SV58 - Muse Video 2",
+            "weight": 30,
+            "frame0_gate": true
+          },
+          {
+            "model": "muse-video-hd",
+            "server": "sv58",
+            "label": "SV58 - Muse Video 2 HD",
+            "weight": 25,
+            "frame0_gate": true
           },
           {
             "model": "muse-sv1",
             "server": "sv62",
-            "label": "SV62 - Muse Video 2 K1 HD"
+            "label": "SV62 - Muse Video 2 K1 HD",
+            "frame0_gate": true
           }
         ]
       }

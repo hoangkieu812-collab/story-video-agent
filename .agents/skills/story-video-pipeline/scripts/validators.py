@@ -634,6 +634,61 @@ def validate_image_prompts_file(scripts_dir: Path, targets: list[str]) -> list[d
                 iss.append("Adult character (age >= 18) tagged as CHILD/MINOR.")
             if _MOJIBAKE_UTF8_RE.search(p):
                 iss.append("UTF-8 mojibake characters detected in image prompt.")
+
+            # Cross-check visible Frame-0 speakers/listeners in script_{idx}.txt vs IMAGE_PROMPTS_JSON[idx]
+            # Prevents stale IMAGE_PROMPTS_JSON character/gender swaps (e.g. story_453 Roland vs Vanessa, story_551 Noah vs Rachel).
+            sp_file = scripts_dir / f"script_{idx}.txt"
+            if sp_file.exists():
+                stxt = repair_mojibake(sp_file.read_text(encoding="utf-8"))
+                m_sa = re.search(r"SCENE ANCHOR:\s*(.*?)(?:\n\s*15-SECOND|\n\s*20-SECOND|\Z)", stxt, re.S | re.I)
+                sa_txt = m_sa.group(1) if m_sa else ""
+                m_early = re.search(r"00\.00[–-]03\.00s(.*?)(?:06\.00|\Z)", stxt, re.S)
+                early_txt = m_early.group(1) if m_early else ""
+                if early_txt:
+                    non_person_tokens = {
+                        "the", "phone", "speaker", "door", "room", "camera", "screen", "man", "woman",
+                        "boy", "girl", "child", "wife", "husband", "mom", "dad", "mother", "father",
+                        "son", "daughter", "sister", "brother", "friend", "boss", "manager", "lawyer",
+                        "doctor", "nurse", "officer", "guard", "waiter", "server", "stranger", "guest",
+                        "himself", "herself", "themselves", "audience", "crowd", "table", "everyone",
+                    }
+                    # Split early_txt into beat chunks around Speaker -> Listener:
+                    beat_iter = list(re.finditer(r"(?m)^\s*([A-Z][a-z]{2,20})\s*(?:→|->)\s*([A-Z][a-z]{2,20})\s*:\s*$", early_txt))
+                    checked_names: set[str] = set()
+                    for bi, bm in enumerate(beat_iter):
+                        b_end = beat_iter[bi + 1].start() if bi + 1 < len(beat_iter) else len(early_txt)
+                        b_body = early_txt[bm.end() : b_end]
+                        b_low = b_body.lower()
+                        is_remote_spk = any(
+                            tok in b_low
+                            for tok in ("through the phone", "through the speaker", "behind the", "muffled", "voiceover", "off-screen", "unseen")
+                        )
+                        cand_names: list[tuple[str, str]] = []
+                        if not is_remote_spk:
+                            cand_names.append(("speaker", bm.group(1)))
+                        if "through the phone" not in b_low and "into the phone" not in b_low:
+                            cand_names.append(("listener", bm.group(2)))
+                        for role_lbl, cname in cand_names:
+                            clow = cname.lower()
+                            if clow in non_person_tokens or clow in checked_names:
+                                continue
+                            checked_names.add(clow)
+                            # Skip if SCENE ANCHOR explicitly places this character concealed/behind door/outside
+                            if re.search(
+                                rf"\b{re.escape(cname)}\b[^.;\n]{{0,60}}\b(?:behind\s+(?:the\s+)?(?:closed\s+)?door|behind\s+it|outside\s+beyond|concealed|hidden\s+behind|unseen|on\s+the\s+phone|through\s+the\s+phone)\b",
+                                sa_txt,
+                                re.I,
+                            ):
+                                continue
+                            # Also skip if name isn't in SCENE ANCHOR at all (e.g. remote phone partner)
+                            if sa_txt and not re.search(rf"\b{re.escape(cname)}\b", sa_txt, re.I):
+                                continue
+                            if not re.search(rf"\b{re.escape(cname)}\b", p, re.I):
+                                iss.append(
+                                    f"Character sync mismatch with script_{idx}.txt: visible Frame-0 {role_lbl} '{cname}' "
+                                    f"from script_{idx}.txt is MISSING in IMAGE_PROMPTS_JSON['{idx}']. "
+                                    f"Update IMAGE_PROMPTS_JSON['{idx}'] to match script_{idx}.txt's exact Frame-0 characters, genders, and ages."
+                                )
         if iss:
             bad.append({"index": idx, "issues": iss})
     return bad
