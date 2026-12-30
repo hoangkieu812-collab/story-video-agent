@@ -24,21 +24,54 @@ import pipeline_manager as pm  # noqa: E402
 import validators  # noqa: E402
 
 
-def load_openai_api_key() -> str:
-    """Load OpenAI API key from OPENAI_API_KEY env var, config.local.json, or config.json."""
-    env_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if env_key:
-        return env_key
+def load_openai_api_keys() -> list[str]:
+    """Load all configured OpenAI API keys (env vars + config.local.json + config.json), deduplicated."""
+    keys: list[str] = []
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and not s.startswith("YOUR_") and s not in keys:
+            keys.append(s)
+
+    env_multi = os.environ.get("OPENAI_API_KEYS", "").strip()
+    if env_multi:
+        for item in env_multi.split(","):
+            _add(item)
+    _add(os.environ.get("OPENAI_API_KEY", ""))
+
     if LOCAL_CONFIG_PATH.exists():
         data = json.loads(LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))
-        val = str(data.get("openai_api_key", "")).strip()
-        if val and not val.startswith("YOUR_"):
-            return val
+        for item in data.get("openai_api_keys", []) or []:
+            _add(item)
+        _add(data.get("openai_api_key", ""))
+
     cfg = pm.load_config()
-    val = str(cfg.get("openai", {}).get("api_key", "")).strip()
-    if val:
-        return val
-    raise RuntimeError("Missing OpenAI API key (set OPENAI_API_KEY or openai_api_key in config.local.json).")
+    for item in cfg.get("openai", {}).get("api_keys", []) or []:
+        _add(item)
+    _add(cfg.get("openai", {}).get("api_key", ""))
+
+    if not keys:
+        raise RuntimeError("Missing OpenAI API key (set OPENAI_API_KEY or openai_api_key/openai_api_keys in config.local.json).")
+    return keys
+
+
+def _story_key_offset(story_id: str | None, count: int) -> int:
+    if not story_id or count <= 1:
+        return 0
+    m = re.search(r"(\d+)$", str(story_id))
+    return (int(m.group(1)) % count) if m else 0
+
+
+def select_openai_api_keys(story_id: str | None = None) -> list[str]:
+    """Return configured OpenAI keys rotated deterministically by story_id for parallel load distribution."""
+    keys = load_openai_api_keys()
+    offset = _story_key_offset(story_id, len(keys))
+    return keys[offset:] + keys[:offset]
+
+
+def load_openai_api_key(story_id: str | None = None) -> str:
+    """Load primary OpenAI API key (rotated by story_id when multiple keys are configured)."""
+    return select_openai_api_keys(story_id)[0]
 
 
 def extract_fenced_block_with_marker(md_path: Path, marker: str) -> str:
@@ -148,16 +181,21 @@ def _parse_sse_response(resp: requests.Response) -> tuple[str, str, dict[str, An
     if stream_error:
         raise RuntimeError(f"OpenAI stream error: {stream_error}")
     if completed_response is not None:
+        resp_status = str(completed_response.get("status") or "completed").lower()
+        if resp_status != "completed":
+            raise RuntimeError(
+                f"OpenAI response incomplete (status={resp_status}): "
+                f"{completed_response.get('incomplete_details') or completed_response.get('error')}"
+            )
         text = extract_response_text(completed_response) or "".join(delta_chunks)
         return str(completed_response.get("id") or resp_id), validators.repair_mojibake(text), completed_response
-    if delta_chunks:
-        joined = validators.repair_mojibake("".join(delta_chunks))
-        return resp_id, joined, {"id": resp_id, "output_text": joined}
-    raise RuntimeError("OpenAI SSE stream ended without response.completed or text output")
+    raise RuntimeError(
+        f"OpenAI SSE stream ended prematurely without response.completed (chunks={len(delta_chunks)})"
+    )
 
 
 def call_responses_api(
-    api_key: str,
+    api_key: str | list[str],
     cfg: dict[str, Any],
     prompt_text: str,
     *,
@@ -168,13 +206,26 @@ def call_responses_api(
     use_previous_response_id: bool | None = None,
     max_output_tokens: int | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
-    """Call OpenAI /v1/responses with SSE streaming (anti-524), retries, and stateless input-history fallback."""
+    """Call OpenAI /v1/responses with SSE streaming (anti-524), multi-key rotation/failover, and history fallback."""
     oa_cfg = cfg.get("openai", {})
     base_url = str(oa_cfg.get("base_url", "https://api.openai.com/v1")).rstrip("/")
     chosen_model = str(model or oa_cfg.get("default_model", "gpt-6-luna"))
     effort = reasoning_effort if reasoning_effort is not None else str(oa_cfg.get("default_reasoning_effort", "medium"))
     timeout_sec = int(oa_cfg.get("timeout_seconds", 300))
     use_stream = bool(oa_cfg.get("stream", True))
+
+    if isinstance(api_key, (list, tuple)):
+        key_ring = [str(k).strip() for k in api_key if str(k).strip()]
+    else:
+        key_ring = [str(api_key).strip()]
+        try:
+            for extra_k in load_openai_api_keys():
+                if extra_k not in key_ring:
+                    key_ring.append(extra_k)
+        except Exception:
+            pass
+    if not key_ring:
+        raise RuntimeError("No OpenAI API key available.")
 
     if use_previous_response_id is None:
         prefer_prev_id = base_url == "https://api.openai.com/v1"
@@ -197,11 +248,6 @@ def call_responses_api(
             p["max_output_tokens"] = max_output_tokens
         return p
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-
     track_quota = bool(oa_cfg.get("track_quota", False))
     env_tq = os.environ.get("OPENAI_TRACK_QUOTA", "").strip().lower()
     if env_tq in ("0", "false", "no"):
@@ -209,9 +255,20 @@ def call_responses_api(
     elif env_tq in ("1", "true", "yes"):
         track_quota = True
 
-    quota_before = _fetch_provider_usage(api_key, base_url) if track_quota else None
+    exhausted_keys: set[str] = set()
+    key_cursor = 0
     last_err: Exception | None = None
-    for attempt in range(5):
+    max_attempts = max(5, len(key_ring) * 3)
+    for attempt in range(max_attempts):
+        available_keys = [k for k in key_ring if k not in exhausted_keys]
+        if not available_keys:
+            raise RuntimeError(f"OpenAI quota/credits exhausted on all {len(key_ring)} keys: {last_err}")
+        active_key = available_keys[key_cursor % len(available_keys)]
+        headers = {
+            "Authorization": f"Bearer {active_key}",
+            "Content-Type": "application/json",
+        }
+        quota_before = _fetch_provider_usage(active_key, base_url) if track_quota else None
         payload = _build_payload(use_prev_id_now)
         try:
             with requests.post(
@@ -225,8 +282,13 @@ def call_responses_api(
                     err_txt = r.text
                     body_low = err_txt.lower()
                     if "credit_balance_exhausted" in body_low or "insufficient_quota" in body_low:
-                        raise RuntimeError(f"OpenAI quota/credits exhausted (HTTP {r.status_code}): {err_txt}")
+                        exhausted_keys.add(active_key)
+                        last_err = RuntimeError(f"OpenAI quota/credits exhausted (HTTP {r.status_code}): {err_txt}")
+                        if len(exhausted_keys) < len(key_ring):
+                            continue
+                        raise last_err
                     last_err = RuntimeError(f"OpenAI HTTP {r.status_code}: {err_txt[:400]}")
+                    key_cursor += 1
                     time.sleep(min(20, 3 * (attempt + 1)))
                     continue
                 if r.status_code == 400:
@@ -241,9 +303,20 @@ def call_responses_api(
                         m in body_low for m in ("quá tải", "overloaded", "please retry", "vui lòng retry", "try again")
                     ):
                         last_err = RuntimeError(f"OpenAI transient HTTP 400: {err_txt[:400]}")
+                        key_cursor += 1
                         time.sleep(min(20, 3 * (attempt + 1)))
                         continue
                     raise RuntimeError(f"OpenAI HTTP 400: {err_txt}")
+                if r.status_code == 401 or r.status_code == 403 or r.status_code == 402:
+                    err_txt = r.text
+                    body_low = err_txt.lower()
+                    if "credit_balance_exhausted" in body_low or "insufficient_quota" in body_low or r.status_code == 402:
+                        exhausted_keys.add(active_key)
+                        last_err = RuntimeError(f"OpenAI quota/credits exhausted (HTTP {r.status_code}): {err_txt}")
+                        if len(exhausted_keys) < len(key_ring):
+                            continue
+                        raise last_err
+                    raise RuntimeError(f"OpenAI HTTP {r.status_code}: {err_txt}")
                 if r.status_code >= 400:
                     raise RuntimeError(f"OpenAI HTTP {r.status_code}: {r.text}")
 
@@ -257,7 +330,7 @@ def call_responses_api(
                     resp_id = str(data.get("id", ""))
                     text_out = validators.repair_mojibake(extract_response_text(data))
 
-            quota_after = _fetch_provider_usage(api_key, base_url) if track_quota else None
+            quota_after = _fetch_provider_usage(active_key, base_url) if track_quota else None
             if quota_before is not None and quota_after is not None:
                 data["_quota_tracking"] = {
                     "tokens_before": quota_before["tokens_used"],
@@ -268,10 +341,18 @@ def call_responses_api(
             return resp_id, text_out, data
         except (requests.RequestException, RuntimeError) as exc:
             msg = str(exc)
-            if "credit_balance_exhausted" in msg.lower() or "insufficient_quota" in msg.lower() or "OpenAI HTTP 400:" in msg:
+            msg_low = msg.lower()
+            if "credit_balance_exhausted" in msg_low or "insufficient_quota" in msg_low:
+                exhausted_keys.add(active_key)
+                last_err = exc
+                if len(exhausted_keys) < len(key_ring):
+                    continue
+                raise
+            if "OpenAI HTTP 400:" in msg:
                 raise
             last_err = exc
-            if attempt == 4:
+            key_cursor += 1
+            if attempt == max_attempts - 1:
                 raise
             time.sleep(min(20, 3 * (attempt + 1)))
 
@@ -299,7 +380,7 @@ def extract_first_code_block(text: str) -> str:
 
 
 def parse_scripts_and_json(raw_text: str) -> tuple[dict[str, str], dict[str, str]]:
-    """Parse 10 fenced ```text blocks (SCRIPT 01..10) and optional ```json block (IMAGE_PROMPTS_JSON)."""
+    """Parse 10 fenced ```text blocks (SCRIPT 01..10) and ```json block (IMAGE_PROMPTS_JSON)."""
     scripts: dict[str, str] = {}
     for block in re.findall(r"```(?:text)?\s*\n(.*?)\n```", raw_text, flags=re.DOTALL):
         cleaned = block.strip()
@@ -319,12 +400,22 @@ def parse_scripts_and_json(raw_text: str) -> tuple[dict[str, str], dict[str, str
                 if idx not in scripts:
                     scripts[idx] = cleaned.split("```")[0].strip()
 
-    json_match = re.findall(r"```json\s*\n(.*?)\n```", raw_text, flags=re.DOTALL)
+    json_matches = re.findall(r"```json\s*\n(.*?)\n```", raw_text, flags=re.DOTALL | re.IGNORECASE)
     image_prompts: dict[str, str] = {}
-    if json_match:
-        parsed = json.loads(json_match[-1].strip())
+    for jm in reversed(json_matches):
+        try:
+            parsed = json.loads(jm.strip())
+        except Exception:
+            continue
         if isinstance(parsed, dict):
-            image_prompts = {str(k).zfill(2): str(v).strip() for k, v in parsed.items()}
+            if "image_prompts" in parsed and isinstance(parsed["image_prompts"], dict):
+                parsed = parsed["image_prompts"]
+            for k, v in parsed.items():
+                mk = re.search(r"(\d{1,2})", str(k))
+                if mk and isinstance(v, str) and v.strip():
+                    image_prompts[f"{int(mk.group(1)):02d}"] = v.strip()
+            if image_prompts:
+                break
 
     return scripts, image_prompts
 
@@ -600,7 +691,7 @@ def cmd_rewrite_hook(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": f"Missing {opening_path}"}))
         return 1
 
-    api_key = load_openai_api_key()
+    api_key = select_openai_api_keys(args.story_id)
     model, effort = _resolve_step_model(cfg, "hook")
     rewrite_on_err = bool(oa_cfg.get("rewrite_on_validation_error", False))
     template = extract_fenced_block_with_marker(REFS_DIR / "prompt_story_and_hook.md", "<PASTE OPENING TEXT HERE>")
@@ -680,9 +771,85 @@ def cmd_generate_scripts(args: argparse.Namespace) -> int:
     mode = str(args.mode or cfg["topai"].get("default_mode", "15s")).lower()
     prompt_file = REFS_DIR / ("prompt_video_20s.md" if mode == "20s" else "prompt_video_15s.md")
     template = extract_fenced_block_with_marker(prompt_file, "<PASTE HOOK HERE>")
+    outfit_pool = list(cfg.get("topai_image", {}).get("outfit_pool") or [])
+    if "<OUTFIT_POOL_HINT>" in template:
+        outfit_hint_str = "; ".join(outfit_pool) if outfit_pool else "varied chic short dresses, mini skirts, and fitted tops"
+        template = template.replace("<OUTFIT_POOL_HINT>", outfit_hint_str)
+
+    # A2: Inject ONLY active tag-scoped rules (or a dedicated per-hook custom prompt from references/custom_hooks/)
+    hook_tags: list[str] = ["STANDARD"]
+    row_index_val: str = ""
+    sheet_number_val: str = ""
+    st_path = story_dir / "state.json"
+    if st_path.exists():
+        try:
+            st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+            raw_ht = st_obj.get("hook_tags")
+            if isinstance(raw_ht, list) and raw_ht:
+                hook_tags = [str(t).strip().upper() for t in raw_ht if str(t).strip()]
+            if st_obj.get("row_index") is not None:
+                row_index_val = str(st_obj.get("row_index")).strip()
+            if st_obj.get("sheet_number") is not None:
+                sheet_number_val = str(st_obj.get("sheet_number")).strip()
+        except Exception:
+            pass
+
+    custom_hook_used: str | None = None
+    custom_hooks_dir = REFS_DIR / "custom_hooks"
+    custom_candidates: list[Path] = []
+    if row_index_val:
+        custom_candidates.append(custom_hooks_dir / f"row_{row_index_val}.md")
+    if sheet_number_val:
+        custom_candidates.append(custom_hooks_dir / f"hook_{sheet_number_val}.md")
+
+    tag_video_block = ""
+    tag_image_block = ""
+    for cand in custom_candidates:
+        if cand.exists():
+            raw_custom = cand.read_text(encoding="utf-8")
+            full_blocks = re.findall(r"```text\s*\n(.*?)\n```", raw_custom, flags=re.DOTALL)
+            full_override = next((b.strip() for b in full_blocks if "<PASTE HOOK HERE>" in b), None)
+            if full_override:
+                template = full_override
+                if "<OUTFIT_POOL_HINT>" in template:
+                    outfit_hint_str = "; ".join(outfit_pool) if outfit_pool else "varied chic short dresses, mini skirts, and fitted tops"
+                    template = template.replace("<OUTFIT_POOL_HINT>", outfit_hint_str)
+            else:
+                m_v = re.search(r"```video_rules\s*\n(.*?)\n```", raw_custom, flags=re.DOTALL | re.IGNORECASE)
+                m_i = re.search(r"```image_rules\s*\n(.*?)\n```", raw_custom, flags=re.DOTALL | re.IGNORECASE)
+                if m_v:
+                    tag_video_block = f"\n### 5. DEDICATED CUSTOM HOOK VIDEO RULES ({cand.stem.upper()})\n{m_v.group(1).strip()}\n"
+                if m_i:
+                    tag_image_block = f"\n5. **DEDICATED CUSTOM HOOK FRAME-0 IMAGE RULES ({cand.stem.upper()}):**\n{m_i.group(1).strip()}\n"
+            custom_hook_used = cand.name
+            break
+
+    tag_rules_path = REFS_DIR / "hook_tag_rules.json"
+    active_non_std = [t for t in hook_tags if t != "STANDARD"]
+    if not custom_hook_used and active_non_std and tag_rules_path.exists():
+        try:
+            tr = json.loads(tag_rules_path.read_text(encoding="utf-8")).get("tags", {})
+            v_lines: list[str] = []
+            i_lines: list[str] = []
+            for t in active_non_std:
+                spec = tr.get(t)
+                if not isinstance(spec, dict):
+                    continue
+                for r_line in spec.get("video_rules") or []:
+                    v_lines.append(f"- [{t}] {r_line}")
+                for r_line in spec.get("image_rules") or []:
+                    i_lines.append(f"- [{t}] {r_line}")
+            if v_lines:
+                tag_video_block = "\n### 5. ACTIVE HOOK-SPECIFIC VIDEO RULES (" + ", ".join(active_non_std) + ")\n" + "\n".join(v_lines) + "\n"
+            if i_lines:
+                tag_image_block = "\n5. **ACTIVE HOOK-SPECIFIC FRAME-0 IMAGE RULES (" + ", ".join(active_non_std) + "):**\n" + "\n".join(f"   {ln}" for ln in i_lines) + "\n"
+        except Exception:
+            pass
+    template = template.replace("<ACTIVE_TAG_VIDEO_RULES>", tag_video_block)
+    template = template.replace("<ACTIVE_TAG_IMAGE_RULES>", tag_image_block)
     prompt = template.replace("<PASTE HOOK HERE>", hook_path.read_text(encoding="utf-8").strip())
 
-    api_key = load_openai_api_key()
+    api_key = select_openai_api_keys(args.story_id)
     model, effort = _resolve_step_model(cfg, "scripts")
     rewrite_on_err = bool(oa_cfg.get("rewrite_on_validation_error", False))
     prev_id: str | None = None
@@ -691,7 +858,7 @@ def cmd_generate_scripts(args: argparse.Namespace) -> int:
     image_prompts: dict[str, str] = {}
     usages: list[dict[str, Any]] = []
     build_from_scripts = bool(cfg.get("topai_image", {}).get("build_from_scripts", False))
-    require_image_json = (not build_from_scripts) and (mode != "15s")
+    require_image_json = not build_from_scripts
 
     max_attempts = 3 if rewrite_on_err else 2
     for attempt in range(max_attempts):
@@ -699,13 +866,18 @@ def cmd_generate_scripts(args: argparse.Namespace) -> int:
             msg = prompt
         else:
             missing_idx = [f"{i:02d}" for i in range(1, 11) if not (scripts_dir / f"script_{i:02d}.txt").exists()]
+            missing_img_idx = [f"{i:02d}" for i in range(1, 11) if f"{i:02d}" not in image_prompts] if require_image_json else []
+            img_issues = val_res.get("image_prompts_issues") or []
+            bad_img_ids = sorted(set(missing_img_idx + [x.get("index") for x in img_issues if isinstance(x, dict) and x.get("index")]))
             if not rewrite_on_err:
-                if not missing_idx:
+                if not missing_idx and not bad_img_ids:
                     break
-                msg = (
-                    f"Only the following script numbers were missing from your previous output: {missing_idx}. "
-                    "Output ONLY those missing scripts in separate ```text ... ``` blocks, keeping the exact same final cliffhanger."
-                )
+                parts_req: list[str] = []
+                if missing_idx:
+                    parts_req.append(f"missing ```text scripts {missing_idx} (keeping the exact same final cliffhanger)")
+                if bad_img_ids:
+                    parts_req.append(f"missing/invalid IMAGE_PROMPTS_JSON entries {bad_img_ids} inside one ```json block")
+                msg = "Output ONLY the " + " and ".join(parts_req) + "."
             else:
                 bad = [s for s in val_res.get("scripts", []) if not s.get("ok")]
                 bad_ids = [s.get("script") for s in bad if s.get("script")]
@@ -715,10 +887,26 @@ def cmd_generate_scripts(args: argparse.Namespace) -> int:
                         f" Unify the final spoken cliffhanger across ALL affected scripts: "
                         f"{json.dumps(val_res.get('cliffhanger_mismatch'), ensure_ascii=False)}."
                     )
-                msg = (
-                    f"Fix ONLY scripts {bad_ids or missing_idx} (issues: {json.dumps(bad, ensure_ascii=False)}).{cliff_note} "
-                    "Output ONLY the revised ```text blocks (`SCRIPT XX`)."
+                div_issues = val_res.get("dialogue_diversity_issues") or []
+                div_note = (
+                    f" DIALOGUE DIVERSITY FAILURE: {json.dumps(div_issues, ensure_ascii=False)} "
+                    "Rewrite Beats 1-3 across the duplicated scripts so EVERY script has fresh, distinct spoken wording while keeping Beat 4 identical."
+                    if div_issues
+                    else ""
                 )
+                req_bits: list[str] = []
+                if bad_ids or missing_idx or div_issues or val_res.get("cliffhanger_mismatch"):
+                    target_note = f"scripts {bad_ids or missing_idx}" if (bad_ids or missing_idx) else "all affected scripts"
+                    req_bits.append(
+                        f"Fix {target_note} (issues: {json.dumps(bad, ensure_ascii=False)}).{cliff_note}{div_note} "
+                        "Output ONLY the revised ```text blocks (`SCRIPT XX`)."
+                    )
+                if bad_img_ids or img_issues:
+                    req_bits.append(
+                        f"Fix/supply IMAGE_PROMPTS_JSON keys {bad_img_ids} (issues: {json.dumps(img_issues, ensure_ascii=False)}) "
+                        "in ONE ```json block with pure-visual Frame-0 prompts matching the revised scripts."
+                    )
+                msg = " ".join(req_bits) or "Output ONLY the missing scripts and IMAGE_PROMPTS_JSON."
         prev_id, raw_reply, raw_json = call_responses_api(
             api_key,
             cfg,
@@ -761,6 +949,7 @@ def cmd_generate_scripts(args: argparse.Namespace) -> int:
                 "model": model,
                 "reasoning_effort": effort,
                 "scripts_dir": str(scripts_dir),
+                "custom_hook_prompt": custom_hook_used,
                 "image_prompts_count": len(image_prompts),
                 "validation": val_res,
                 "usage": usages,
@@ -829,7 +1018,7 @@ def cmd_generate_blueprint(args: argparse.Namespace) -> int:
     opening_txt = opening_path.read_text(encoding="utf-8").strip() if opening_path.exists() else ""
     hook_txt = hook_path.read_text(encoding="utf-8").strip()
     model, effort = _resolve_step_model(cfg, "blueprint")
-    api_key = load_openai_api_key()
+    api_key = select_openai_api_keys(args.story_id)
 
     _, raw_reply, raw_json = call_responses_api(
         api_key,
@@ -893,6 +1082,57 @@ def _split_chapters_and_facts(raw_reply: str) -> tuple[str, list[str]]:
     return chapters_txt, facts_lines
 
 
+def _clean_chapter_headers(txt: str) -> str:
+    txt = re.sub(r"(?m)^\s*\*\*(CHAPTER\s+\d+:[^\n*]+)\*\*\s*$", r"\1", txt)
+    txt = re.sub(r"(?m)^\s*#+\s*(CHAPTER\s+\d+:[^\n]+)\s*$", r"\1", txt)
+    return txt.strip()
+
+
+def _chapter_stats(txt: str, ch_min: int = 2200, ch_max: int = 2800) -> list[dict[str, Any]]:
+    parts = [c.strip() for c in re.split(r"(?m)(?=^CHAPTER\s+\d+:)", txt) if c.strip()]
+    out: list[dict[str, Any]] = []
+    for c in parts:
+        hdr = c.splitlines()[0].strip() if c.splitlines() else ""
+        if re.match(r"^CHAPTER\s+\d+:", hdr):
+            w = len(c.split())
+            out.append({"header": hdr, "words": w, "within_target": ch_min <= w <= ch_max})
+    return out
+
+
+def _validate_chapter_completeness(
+    txt: str,
+    ch_num: int,
+    *,
+    is_final: bool,
+    min_words: int = 1500,
+    has_closed_block: bool = True,
+) -> list[str]:
+    """Detect truncated or incomplete chapters (over-target length is allowed; cutoffs must be fixed)."""
+    issues: list[str] = []
+    if not has_closed_block:
+        issues.append(f"Chapter {ch_num} missing closing ``` fence (stream truncated)")
+    if not re.search(rf"(?m)^CHAPTER\s+{ch_num}:", txt):
+        issues.append(f"Chapter {ch_num} missing expected CHAPTER {ch_num}: header")
+    words = len(txt.split())
+    if words < min_words:
+        issues.append(f"Chapter {ch_num} too short ({words} words < {min_words}) — incomplete/truncated")
+    non_empty = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if is_final:
+        if not non_empty or not re.match(r"^THE END$", non_empty[-1], flags=re.IGNORECASE):
+            issues.append(f"Final Chapter {ch_num} missing 'THE END' line")
+        narrative_last = (
+            non_empty[-2]
+            if len(non_empty) >= 2 and re.match(r"^THE END$", non_empty[-1], flags=re.IGNORECASE)
+            else (non_empty[-1] if non_empty else "")
+        )
+    else:
+        narrative_last = non_empty[-1] if non_empty else ""
+    if not narrative_last or not re.search(r"[.!?\"”’'…)]$", narrative_last):
+        tail_preview = narrative_last[-60:] if narrative_last else "<empty>"
+        issues.append(f"Chapter {ch_num} ends mid-sentence/mid-word ({tail_preview!r})")
+    return issues
+
+
 def cmd_generate_novel(args: argparse.Namespace) -> int:
     cfg = pm.load_config()
     oa_cfg = cfg.get("openai", {})
@@ -917,7 +1157,7 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
     bp = json.loads(bp_path.read_text(encoding="utf-8"))
 
     novel_model, novel_effort = _resolve_step_model(cfg, "novel")
-    api_key = load_openai_api_key()
+    api_key = select_openai_api_keys(args.story_id)
     hook_txt = hook_path.read_text(encoding="utf-8").strip()
 
     title_line = str(bp.get("title") or "UNTITLED STORY").strip().upper()
@@ -933,21 +1173,6 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
         },
         ensure_ascii=False,
     )
-
-    def _clean_chapter_headers(txt: str) -> str:
-        txt = re.sub(r"(?m)^\s*\*\*(CHAPTER\s+\d+:[^\n*]+)\*\*\s*$", r"\1", txt)
-        txt = re.sub(r"(?m)^\s*#+\s*(CHAPTER\s+\d+:[^\n]+)\s*$", r"\1", txt)
-        return txt.strip()
-
-    def _chapter_stats(txt: str) -> list[dict[str, Any]]:
-        parts = [c.strip() for c in re.split(r"(?m)(?=^CHAPTER\s+\d+:)", txt) if c.strip()]
-        out: list[dict[str, Any]] = []
-        for c in parts:
-            hdr = c.splitlines()[0].strip() if c.splitlines() else ""
-            if re.match(r"^CHAPTER\s+\d+:", hdr):
-                w = len(c.split())
-                out.append({"header": hdr, "words": w, "within_target": ch_min <= w <= ch_max})
-        return out
 
     resume_mode = bool(getattr(args, "resume", False))
     facts_file = story_dir / "rolling_facts.txt"
@@ -973,11 +1198,19 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
 
     for ch_cursor in range(1, target_total_ch + 1):
         out_file = chapters_dir / f"chapter_{ch_cursor:02d}.txt"
+        is_final_batch = ch_cursor >= target_total_ch
         if resume_mode and out_file.exists():
             existing_raw = out_file.read_text(encoding="utf-8").strip()
             existing_body = re.sub(r"^#\s*\*\*[^\n]+\*\*\s*\n+", "", existing_raw).strip()
-            if existing_body and len(existing_body.split()) >= 500 and f"CHAPTER {ch_cursor}:" in existing_body:
-                stats_batch = _chapter_stats(existing_body)
+            resume_issues = _validate_chapter_completeness(
+                existing_body,
+                ch_cursor,
+                is_final=is_final_batch,
+                min_words=1500,
+                has_closed_block=True,
+            )
+            if existing_body and not resume_issues:
+                stats_batch = _chapter_stats(existing_body, ch_min=ch_min, ch_max=ch_max)
                 for st in stats_batch:
                     if not st["within_target"]:
                         warnings.append(f"{st['header']}: {st['words']} words (target {ch_min}-{ch_max})")
@@ -990,8 +1223,6 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
                 elif stats_batch:
                     rolling_facts.append(f"[Ch {ch_cursor}] Completed: {', '.join(s['header'] for s in stats_batch)}")
                 continue
-
-        is_final_batch = ch_cursor >= target_total_ch
         batch_plan = [c for c in bp_chapters if int(c.get("chapter", 0) or 0) == ch_cursor]
         plan_txt = json.dumps(batch_plan, ensure_ascii=False)
         facts_txt = "\n".join(rolling_facts[-20:]) if rolling_facts else "(Initial chapter — start directly from HOOK/OPENING.)"
@@ -1037,21 +1268,65 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
             f"{context_block}"
         )
 
-        _, raw_reply, raw_json = call_responses_api(
-            api_key,
-            cfg,
-            batch_prompt,
-            model=novel_model,
-            reasoning_effort=novel_effort,
-        )
-        usages.append(_record_api_usage(story_dir, "generate-novel", novel_model, novel_effort, raw_json))
+        body_clean = ""
+        new_facts: list[str] = []
+        last_comp_issues: list[str] = []
+        for ch_attempt in range(3):
+            attempt_prompt = batch_prompt
+            if ch_attempt > 0 and last_comp_issues:
+                attempt_prompt = (
+                    f"{batch_prompt}\n\n"
+                    f"<COMPLETION_CORRECTION>\n"
+                    f"Previous draft was rejected as incomplete/truncated: {'; '.join(last_comp_issues)}.\n"
+                    f"Write the ENTIRE CHAPTER {ch_cursor} completely ({ch_target_words} words, >=1500 words), "
+                    f"ending on a full finished sentence inside a closed ```text ... ``` block"
+                    + (" followed by `THE END`." if is_final_batch else ".")
+                    + "\n</COMPLETION_CORRECTION>"
+                )
+            _, raw_reply, raw_json = call_responses_api(
+                api_key,
+                cfg,
+                attempt_prompt,
+                model=novel_model,
+                reasoning_effort=novel_effort,
+            )
+            usages.append(_record_api_usage(story_dir, "generate-novel", novel_model, novel_effort, raw_json))
 
-        body_raw, new_facts = _split_chapters_and_facts(raw_reply)
-        body_clean = _clean_chapter_headers(body_raw)
-        if not is_final_batch:
-            body_clean = re.sub(r"\n*\s*THE END\s*$", "", body_clean, flags=re.IGNORECASE).strip()
+            has_closed_text = bool(re.search(r"```(?:text)?\s*\n.*?\n```", raw_reply, flags=re.DOTALL | re.IGNORECASE))
+            body_raw, new_facts = _split_chapters_and_facts(raw_reply)
+            body_clean = _clean_chapter_headers(body_raw)
+            if not is_final_batch:
+                body_clean = re.sub(r"\n*\s*THE END\s*$", "", body_clean, flags=re.IGNORECASE).strip()
 
-        stats_batch = _chapter_stats(body_clean)
+            last_comp_issues = _validate_chapter_completeness(
+                body_clean,
+                ch_cursor,
+                is_final=is_final_batch,
+                min_words=1500,
+                has_closed_block=has_closed_text,
+            )
+            if not last_comp_issues:
+                break
+            print(
+                f"[generate-novel] Chapter {ch_cursor} incomplete on attempt {ch_attempt + 1}/3: {last_comp_issues}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        if last_comp_issues:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "story_id": args.story_id,
+                        "error": f"Chapter {ch_cursor} failed completeness check after 3 attempts: {'; '.join(last_comp_issues)}",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 1
+
+        stats_batch = _chapter_stats(body_clean, ch_min=ch_min, ch_max=ch_max)
         for st in stats_batch:
             if not st["within_target"]:
                 warnings.append(f"{st['header']}: {st['words']} words (target {ch_min}-{ch_max})")
@@ -1096,19 +1371,16 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_audit_novel(args: argparse.Namespace) -> int:
-    cfg = pm.load_config()
-    runs_dir = pm.get_runs_dir(cfg)
-    story_dir = pm.resolve_story_dir(cfg, runs_dir, args.story_id)
+def _run_single_audit_pass(
+    cfg: dict[str, Any],
+    story_dir: Path,
+    story_id: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     opening_path = story_dir / "opening.txt"
     hook_path = story_dir / "hook.txt"
     bp_path = story_dir / "blueprint.json"
     facts_path = story_dir / "rolling_facts.txt"
     full_path = story_dir / "full_story.txt"
-
-    if not full_path.exists():
-        print(json.dumps({"ok": False, "error": f"Missing {full_path}"}))
-        return 1
 
     full_txt = full_path.read_text(encoding="utf-8").strip()
     full_words = full_txt.split()
@@ -1143,7 +1415,7 @@ def cmd_audit_novel(args: argparse.Namespace) -> int:
     )
 
     model, effort = _resolve_step_model(cfg, "audit")
-    api_key = load_openai_api_key()
+    api_key = select_openai_api_keys(story_id)
     _, raw_reply, raw_json = call_responses_api(
         api_key,
         cfg,
@@ -1155,6 +1427,190 @@ def cmd_audit_novel(args: argparse.Namespace) -> int:
     audit_obj = _extract_json_block(raw_reply)
     if not audit_obj:
         audit_obj = {"verdict": "WARN", "ending_resolved": None, "summary": raw_reply[:400], "issues": []}
+    return audit_obj, usage
+
+
+def _rewrite_failed_chapters_from_audit(
+    cfg: dict[str, Any],
+    story_dir: Path,
+    story_id: str,
+    audit_obj: dict[str, Any],
+) -> dict[str, Any]:
+    """Automatically rewrite only the specific chapters flagged in a FAIL audit, then re-assemble full_story.txt."""
+    oa_cfg = cfg.get("openai", {})
+    val_cfg = cfg.get("validation", {})
+    ch_target_words = int(oa_cfg.get("novel_chapter_target_words") or 2500)
+    ch_min = int(val_cfg.get("chapter_min_words", 2200))
+    ch_max = int(val_cfg.get("chapter_max_words", 2800))
+
+    chapters_dir = story_dir / "chapters"
+    chapter_files = sorted(chapters_dir.glob("chapter_*.txt"))
+    total_ch = len(chapter_files)
+    if total_ch == 0:
+        return {"applied": False, "reason": "No chapter files found."}
+
+    bp_path = story_dir / "blueprint.json"
+    bp = json.loads(bp_path.read_text(encoding="utf-8")) if bp_path.exists() else {}
+    title_line = str(bp.get("title") or (story_dir / "title.txt").read_text(encoding="utf-8").strip() or "UNTITLED STORY").strip().upper()
+    bp_chapters = bp.get("chapters") or []
+    bible_compact = json.dumps(
+        {
+            "title": title_line,
+            "timeline": bp.get("timeline", []),
+            "characters": bp.get("characters", []),
+            "clues_and_rules": bp.get("clues_and_rules", []),
+        },
+        ensure_ascii=False,
+    )
+
+    issues = audit_obj.get("issues") or []
+    target_nums: list[int] = []
+    for iss in issues:
+        if not isinstance(iss, dict):
+            continue
+        sev = str(iss.get("severity") or "").lower()
+        if sev == "low":
+            continue
+        m_num = re.search(r"(\d+)", str(iss.get("chapter") or ""))
+        if m_num:
+            num = int(m_num.group(1))
+            if 1 <= num <= total_ch and num not in target_nums:
+                target_nums.append(num)
+    if audit_obj.get("ending_resolved") is False and total_ch not in target_nums:
+        target_nums.append(total_ch)
+    target_nums = sorted(target_nums)[:3]
+    if not target_nums:
+        return {"applied": False, "reason": "No specific failing chapter numbers identified."}
+
+    facts_file = story_dir / "rolling_facts.txt"
+    facts_by_ch: dict[int, str] = {}
+    if facts_file.exists():
+        for ln in facts_file.read_text(encoding="utf-8").splitlines():
+            m_f = re.match(r"^\[Ch\s+(\d+)\]\s*(.+)$", ln.strip())
+            if m_f:
+                facts_by_ch[int(m_f.group(1))] = ln.strip()
+
+    novel_model, novel_effort = _resolve_step_model(cfg, "novel")
+    api_key = select_openai_api_keys(story_id)
+    hook_txt = (story_dir / "hook.txt").read_text(encoding="utf-8").strip() if (story_dir / "hook.txt").exists() else ""
+
+    rewritten: list[int] = []
+    fix_usages: list[dict[str, Any]] = []
+    for ch_num in target_nums:
+        is_final = ch_num >= total_ch
+        ch_issues = [
+            iss for iss in issues
+            if isinstance(iss, dict)
+            and (
+                str(ch_num) in re.findall(r"\d+", str(iss.get("chapter") or ""))
+                or (is_final and audit_obj.get("ending_resolved") is False)
+            )
+        ]
+        prev_tail = ""
+        if ch_num == 1:
+            prev_ctx = f"<HOOK>\n{hook_txt}\n</HOOK>"
+        else:
+            prev_path = chapters_dir / f"chapter_{ch_num - 1:02d}.txt"
+            if prev_path.exists():
+                prev_words = prev_path.read_text(encoding="utf-8").split()
+                prev_tail = " ".join(prev_words[-260:])
+            prev_facts = "\n".join(facts_by_ch[c] for c in sorted(facts_by_ch) if c < ch_num)
+            prev_ctx = (
+                f"<FACTS_BEFORE_CH_{ch_num}>\n{prev_facts}\n</FACTS_BEFORE_CH_{ch_num}>\n\n"
+                f"<PREVIOUS_CHAPTER_ENDING>\n{prev_tail}\n</PREVIOUS_CHAPTER_ENDING>"
+            )
+
+        next_head = ""
+        if not is_final:
+            next_path = chapters_dir / f"chapter_{ch_num + 1:02d}.txt"
+            if next_path.exists():
+                next_head = " ".join(next_path.read_text(encoding="utf-8").split()[:220])
+        next_ctx = f"\n\n<NEXT_CHAPTER_OPENING_FOR_CONTINUITY>\n{next_head}\n</NEXT_CHAPTER_OPENING_FOR_CONTINUITY>" if next_head else ""
+
+        plan_txt = json.dumps([c for c in bp_chapters if int(c.get("chapter", 0) or 0) == ch_num], ensure_ascii=False)
+        ending_rule = (
+            "This is the FINAL chapter. Resolve ALL conflicts, villain accountability, and character fates completely "
+            "before writing `THE END` as the final line inside the `text` block."
+            if is_final
+            else "Do NOT write `THE END` yet; bridge naturally into <NEXT_CHAPTER_OPENING_FOR_CONTINUITY>."
+        )
+
+        fix_prompt = (
+            f"Rewrite ONLY CHAPTER {ch_num} of the novel to fix ALL logic/continuity defects listed in <AUDIT_ISSUES_TO_FIX> "
+            "while obeying <STORY_BIBLE> and <CHAPTER_PLAN> strictly.\n\n"
+            f"- Target approximately {ch_target_words} words (strictly aim for {ch_min}–{ch_max} words; never truncate).\n"
+            "- Use exact single-line header: `CHAPTER N:ALL CAPS TITLE` (no `#`, no `*`, Arabic numerals, no space after colon).\n"
+            f"- {ending_rule}\n\n"
+            "OUTPUT FORMAT:\n"
+            "1. First, ONE closed ```text ... ``` block containing ONLY the corrected CHAPTER.\n"
+            "2. Immediately after, ONE concise ```facts ... ``` block (4–6 short bullet lines).\n\n"
+            f"<AUDIT_ISSUES_TO_FIX>\n{json.dumps(ch_issues, ensure_ascii=False, indent=2)}\n</AUDIT_ISSUES_TO_FIX>\n\n"
+            f"<STORY_BIBLE>\n{bible_compact}\n</STORY_BIBLE>\n\n"
+            f"<CHAPTER_PLAN>\n{plan_txt}\n</CHAPTER_PLAN>\n\n"
+            f"{prev_ctx}{next_ctx}"
+        )
+
+        body_clean = ""
+        new_facts: list[str] = []
+        last_comp: list[str] = []
+        for attempt in range(2):
+            _, raw_reply, raw_json = call_responses_api(
+                api_key, cfg, fix_prompt, model=novel_model, reasoning_effort=novel_effort
+            )
+            fix_usages.append(_record_api_usage(story_dir, "audit-autofix", novel_model, novel_effort, raw_json))
+            has_closed = bool(re.search(r"```(?:text)?\s*\n.*?\n```", raw_reply, flags=re.DOTALL | re.IGNORECASE))
+            body_raw, new_facts = _split_chapters_and_facts(raw_reply)
+            body_clean = _clean_chapter_headers(body_raw)
+            if not is_final:
+                body_clean = re.sub(r"\n*\s*THE END\s*$", "", body_clean, flags=re.IGNORECASE).strip()
+            last_comp = _validate_chapter_completeness(
+                body_clean, ch_num, is_final=is_final, min_words=1500, has_closed_block=has_closed
+            )
+            if not last_comp:
+                break
+
+        if not last_comp:
+            out_file = chapters_dir / f"chapter_{ch_num:02d}.txt"
+            content_to_write = f"# **{title_line}**\n\n{body_clean}\n" if ch_num == 1 else f"{body_clean}\n"
+            out_file.write_text(content_to_write, encoding="utf-8")
+            if new_facts:
+                facts_by_ch[ch_num] = f"[Ch {ch_num}] " + " | ".join(f.lstrip("-* ") for f in new_facts[:6])
+            rewritten.append(ch_num)
+
+    if rewritten:
+        if facts_by_ch:
+            facts_file.write_text("\n".join(facts_by_ch[c] for c in sorted(facts_by_ch)) + "\n", encoding="utf-8")
+        asm_cmd = [
+            sys.executable, str(SCRIPT_DIR / "pipeline_manager.py"),
+            "assemble-story", "--story-id", story_id, "--title", title_line, "--compact",
+        ]
+        subprocess.run(asm_cmd, capture_output=True, text=True, encoding="utf-8")
+
+    return {"applied": bool(rewritten), "rewritten_chapters": rewritten, "usages": fix_usages}
+
+
+def cmd_audit_novel(args: argparse.Namespace) -> int:
+    cfg = pm.load_config()
+    runs_dir = pm.get_runs_dir(cfg)
+    story_dir = pm.resolve_story_dir(cfg, runs_dir, args.story_id)
+    full_path = story_dir / "full_story.txt"
+
+    if not full_path.exists():
+        print(json.dumps({"ok": False, "error": f"Missing {full_path}"}))
+        return 1
+
+    model, effort = _resolve_step_model(cfg, "audit")
+    audit_obj, usage = _run_single_audit_pass(cfg, story_dir, args.story_id)
+    auto_fix_info: dict[str, Any] = {"applied": False}
+
+    verdict = str(audit_obj.get("verdict") or "").upper()
+    if getattr(args, "auto_fix", False) and (verdict == "FAIL" or audit_obj.get("ending_resolved") is False):
+        initial_audit = dict(audit_obj)
+        auto_fix_info = _rewrite_failed_chapters_from_audit(cfg, story_dir, args.story_id, audit_obj)
+        if auto_fix_info.get("applied"):
+            audit_obj, re_usage = _run_single_audit_pass(cfg, story_dir, args.story_id)
+            auto_fix_info["initial_audit"] = initial_audit
+            auto_fix_info["reaudit_usage"] = re_usage
 
     audit_payload = {
         "ok": True,
@@ -1162,6 +1618,7 @@ def cmd_audit_novel(args: argparse.Namespace) -> int:
         "model": model,
         "reasoning_effort": effort,
         "audit": audit_obj,
+        "auto_fix": auto_fix_info,
         "usage": usage,
     }
     (story_dir / "logic_audit.json").write_text(json.dumps(audit_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1266,40 +1723,45 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 1
 
-    # Stage 3 (parallel): Frame-0 images (TopAI SV3) + Blueprint & Full Novel (API).
+    # Stage 3a: Generate Blueprint FIRST so character ages/roles in blueprint.json are ready for Frame-0 image prompts.
+    bp_path = story_dir / "blueprint.json"
+    bp_obj: dict[str, Any] = {}
+    bp_valid = False
+    if resume_mode and bp_path.exists():
+        try:
+            bp_data = json.loads(bp_path.read_text(encoding="utf-8"))
+            if isinstance(bp_data, dict) and bp_data.get("chapters"):
+                bp_valid = True
+                bp_obj = {"ok": True, "resumed": True, "title": bp_data.get("title"), "blueprint_path": str(bp_path)}
+        except Exception:
+            bp_valid = False
+
+    if not bp_valid:
+        bp_proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "generate-blueprint", "--story-id", args.story_id],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=child_env,
+        )
+        bp_obj = _parse_json_output(bp_proc.stdout, bp_proc.stderr)
+        if bp_proc.returncode != 0:
+            report["steps"]["generate-blueprint"] = bp_obj
+            report["ok"] = False
+            report["failed_step"] = "generate-blueprint"
+            report["error"] = bp_obj.get("error") or (bp_proc.stderr.strip()[-500:] if bp_proc.stderr else f"exit {bp_proc.returncode}")
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 1
+
+    report["steps"]["generate-blueprint"] = bp_obj
+
+    # Stage 3b (parallel): Frame-0 images (TopAI SV3, now with blueprint.json character ages) + Full Novel (API).
     # As soon as Frame-0 images finish, optionally launch TopAI Video generation in parallel with Novel/Audit/CMS.
     import threading
 
     novel_result_box: dict[str, Any] = {}
 
     def _run_novel_chain() -> None:
-        bp_path = story_dir / "blueprint.json"
-        bp_obj: dict[str, Any] = {}
-        bp_valid = False
-        if resume_mode and bp_path.exists():
-            try:
-                bp_data = json.loads(bp_path.read_text(encoding="utf-8"))
-                if isinstance(bp_data, dict) and bp_data.get("chapters"):
-                    bp_valid = True
-                    bp_obj = {"ok": True, "resumed": True, "title": bp_data.get("title"), "blueprint_path": str(bp_path)}
-            except Exception:
-                bp_valid = False
-
-        if not bp_valid:
-            bp_proc = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve()), "generate-blueprint", "--story-id", args.story_id],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=child_env,
-            )
-            bp_obj = _parse_json_output(bp_proc.stdout, bp_proc.stderr)
-            if bp_proc.returncode != 0:
-                novel_result_box["rc"] = bp_proc.returncode
-                novel_result_box["error"] = bp_obj.get("error") or (bp_proc.stderr.strip()[-500:] if bp_proc.stderr else f"exit {bp_proc.returncode}")
-                novel_result_box["bundle"] = {"blueprint": bp_obj}
-                return
-
         nov_cmd = [sys.executable, str(Path(__file__).resolve()), "generate-novel", "--story-id", args.story_id]
         if resume_mode:
             nov_cmd.append("--resume")
@@ -1335,18 +1797,22 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
     if img_proc.returncode == 0 and getattr(args, "with_video", False):
         cfg_workers = int(cfg.get("topai", {}).get("parallel_workers", 10))
         workers = int(args.video_workers) if getattr(args, "video_workers", None) is not None else cfg_workers
+        vid_cmd = [
+            sys.executable,
+            str(SCRIPT_DIR / "topai_api.py"),
+            "run-story",
+            "--story-id",
+            args.story_id,
+            "--mode",
+            mode,
+            "--workers",
+            str(max(1, workers)),
+        ]
+        vid_max_rt = getattr(args, "video_max_runtime", None)
+        if vid_max_rt is not None and int(vid_max_rt) > 0:
+            vid_cmd.extend(["--max-runtime", str(int(vid_max_rt))])
         video_proc = subprocess.Popen(
-            [
-                sys.executable,
-                str(SCRIPT_DIR / "topai_api.py"),
-                "run-story",
-                "--story-id",
-                args.story_id,
-                "--mode",
-                mode,
-                "--workers",
-                str(max(1, workers)),
-            ],
+            vid_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1378,16 +1844,29 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1
 
-    # Stage 4: Logic Audit (optional; skip when audit_enabled=false or --skip-audit)
+    # Stage 4: Logic Audit + auto-rewrite failing chapters when audit_enabled=true
     audit_enabled = bool(cfg.get("openai", {}).get("audit_enabled", True)) and not bool(getattr(args, "skip_audit", False))
     if audit_enabled:
         aud_proc = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "audit-novel", "--story-id", args.story_id],
+            [sys.executable, str(Path(__file__).resolve()), "audit-novel", "--story-id", args.story_id, "--auto-fix"],
             capture_output=True,
             text=True,
             encoding="utf-8",
+            env=child_env,
         )
         report["steps"]["audit-novel"] = _parse_json_output(aud_proc.stdout, aud_proc.stderr)
+        if report["steps"]["audit-novel"].get("auto_fix", {}).get("applied"):
+            full_re_txt = (story_dir / "full_story.txt").read_text(encoding="utf-8") if (story_dir / "full_story.txt").exists() else ""
+            val_cfg = cfg.get("validation", {})
+            c_min = int(val_cfg.get("chapter_min_words", 2200))
+            c_max = int(val_cfg.get("chapter_max_words", 2800))
+            re_stats = _chapter_stats(full_re_txt, ch_min=c_min, ch_max=c_max)
+            report["steps"]["generate-novel"]["chapter_stats"] = re_stats
+            report["steps"]["generate-novel"]["word_count_warnings"] = [
+                f"{st['header']}: {st['words']} words (target {c_min}-{c_max})"
+                for st in re_stats
+                if not st["within_target"]
+            ]
     else:
         report["steps"]["audit-novel"] = {
             "ok": True,
@@ -1448,12 +1927,38 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
     check_file = pm.write_story_check_report(cfg, runs_dir, args.story_id)
     models_file = write_gpt_models_report(cfg, runs_dir, args.story_id)
 
+    # Auto-translate Hook + 10 Scripts to VI and update master G:\VIDEO AI\TONG_HOP_SCRIPT.xlsx
+    # In decoupled batch mode (--skip-excel), batch_runner.py syncs Excel periodically to avoid rewrite contention.
+    excel_script = SCRIPT_DIR / "export_review_excel.py"
+    if excel_script.exists() and not bool(getattr(args, "skip_excel", False)):
+        try:
+            subprocess.run(
+                [sys.executable, str(excel_script), "--story-id", args.story_id, "--workers", "1"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=240,
+            )
+        except Exception:
+            pass
+
     if video_proc is not None:
         vid_out, vid_err = video_proc.communicate()
         report["steps"]["generate-videos"] = _parse_json_output(vid_out, vid_err)
         latest_story_dir = pm.resolve_story_dir(cfg, runs_dir, args.story_id)
         check_file = pm.write_story_check_report(cfg, runs_dir, args.story_id)
         models_file = write_gpt_models_report(cfg, runs_dir, args.story_id)
+        if excel_script.exists():
+            try:
+                subprocess.run(
+                    [sys.executable, str(excel_script), "--no-translate"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=60,
+                )
+            except Exception:
+                pass
 
     usage_summary = _summarize_api_usage(latest_story_dir)
     report["ok"] = True
@@ -1518,6 +2023,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_aud = sub.add_parser("audit-novel", help="Run logic and continuity audit on generated novel")
     p_aud.add_argument("--story-id", required=True)
+    p_aud.add_argument("--auto-fix", action="store_true", help="Automatically rewrite failing chapters when verdict is FAIL")
     p_aud.set_defaults(func=cmd_audit_novel)
 
     p_all = sub.add_parser("run-part1", help="Run full Part 1 (hook, scripts, parallel images+blueprint/novel, logic audit, local export)")
@@ -1526,8 +2032,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--publish", action="store_true", help="Also publish Part 1 to CMS and verify link.txt")
     p_all.add_argument("--with-video", action="store_true", help="Start TopAI video generation immediately after Frame-0 images finish, in parallel with novel/CMS")
     p_all.add_argument("--video-workers", type=int, default=None, help="Override TopAI parallel video workers per story")
+    p_all.add_argument("--video-max-runtime", type=int, default=None, help="Soft max runtime seconds for video phase (0=unlimited; allows batch straggler defer)")
     p_all.add_argument("--no-quota", action="store_true", help="Disable per-call provider quota polling")
     p_all.add_argument("--skip-audit", action="store_true", help="Skip the API-based logic audit step while keeping all free Python validations")
+    p_all.add_argument("--skip-excel", action="store_true", help="Skip per-story Excel workbook rebuild (used by decoupled batch_runner)")
     p_all.add_argument("--resume", action="store_true", help="Skip already-valid hook/scripts/blueprint/chapters when resuming")
     p_all.add_argument("--compact", action="store_true", help="Print minimal single-line JSON summary")
     p_all.set_defaults(func=cmd_run_part1)

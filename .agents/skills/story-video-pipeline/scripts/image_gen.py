@@ -10,6 +10,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -32,12 +33,12 @@ DEFAULT_OUTFIT_POOL = [
     "tailored mini shorts and silk spaghetti-strap camisole",
     "flared mini skirt and cropped fitted top",
     "tasteful micro mini dress",
-    "chic preppy pleated mini skirt and fitted blouse",
+    "high-waisted mini skirt and fitted off-shoulder crop top",
     "glamorous spaghetti-strap satin mini dress",
     "stylish short cocktail dress",
     "sleek slit bodycon mini dress",
     "off-shoulder satin mini dress",
-    "halter cutout mini dress",
+    "glamorous sweetheart-neck satin mini dress",
 ]
 
 DEFAULT_SCRIPT_IMAGE_TEMPLATE = (
@@ -45,11 +46,12 @@ DEFAULT_SCRIPT_IMAGE_TEMPLATE = (
     "(no collage, no split screen, no text or watermarks) matching the exact opening moment, "
     "camera framing, character placement, and setting of the script below.\n\n"
     "CHARACTERS:\n"
-    "- Female lead: strikingly beautiful 20-year-old European woman, slim hourglass model figure, "
+    "- Female lead: strikingly beautiful 23-year-old European woman, slim hourglass model figure, "
     "1.72m tall, wearing a glamorous short outfit suited to the story setting (such as {outfit_hint}; "
     "randomly varied among short mini skirt, mini shorts and spaghetti-strap camisole, flared mini skirt, "
-    "micro mini dress, chic preppy mini outfit, spaghetti-strap mini dress, stylish short dress, or slit "
-    "bodycon mini dress — must fit the exact room/space in the scene; tasteful PG-13 high-fashion glamour, no nudity).\n"
+    "micro mini dress, off-shoulder crop top and mini skirt, spaghetti-strap mini dress, stylish short dress, "
+    "sweetheart-neck satin mini dress, or slit bodycon mini dress — must fit the exact room/space in the scene; "
+    "tasteful PG-13 high-fashion glamour, no nudity).\n"
     "- Male lead(s): tall, broad-shouldered 30-year-old European man/men, 1.86m tall, wearing attire fitting "
     "the scene's space.\n"
     "- Natural interpersonal eyelines (characters look at each other or at the scene action, NEVER looking "
@@ -94,21 +96,330 @@ def extract_frame0_blueprint(script_text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _extract_story_character_context(story_dir: Path) -> dict[str, Any]:
+    """Read blueprint.json (if present) and hook/opening to identify minors (<18), young/mid adults (18-54), and seniors (55+)."""
+    minors: list[dict[str, str]] = []
+    adults: list[dict[str, str]] = []
+    seniors: list[dict[str, str]] = []
+    minor_match_tokens: set[str] = {
+        "child", "children", "kid", "kids", "toddler", "baby", "infant",
+        "boy", "boys", "girl", "girls", "little girl", "little boy",
+        "brother", "sister", "daughter", "son", "teen", "teenager",
+    }
+    senior_match_tokens: set[str] = {
+        "grandma", "grandmother", "nana", "granny", "grandpa", "grandfather",
+        "elderly", "senior", "old woman", "old man", "mother-in-law", "father-in-law",
+    }
+    senior_female_tokens: set[str] = {"grandma", "grandmother", "nana", "granny", "mother-in-law", "old woman"}
+    senior_male_tokens: set[str] = {"grandpa", "grandfather", "father-in-law", "old man"}
+    adult_female_tokens: set[str] = {"mom", "mother", "wife", "woman", "girlfriend", "mistress", "fiancee", "bride", "aunt"}
+    adult_male_tokens: set[str] = {"dad", "father", "husband", "man", "boyfriend", "lover", "fiance", "groom", "uncle"}
+
+    bp_path = story_dir / "blueprint.json"
+    if bp_path.exists():
+        try:
+            bp = json.loads(bp_path.read_text(encoding="utf-8"))
+            for ch in bp.get("characters", []) or []:
+                if not isinstance(ch, dict):
+                    continue
+                name = str(ch.get("name") or "").strip()
+                age_raw = str(ch.get("age") or "").strip()
+                role = str(ch.get("role") or "").strip()
+                m_age = re.search(r"\d+", age_raw)
+                age_num = int(m_age.group(0)) if m_age else None
+                role_low = role.lower()
+                # Strip organization/job phrases that falsely contain "child"/"senior"/"boy"/"girl"
+                role_clean = re.sub(
+                    r"\b(?:children'?s\s+(?:foundation|hospital|charity|center|museum|ward|fund)|"
+                    r"boyfriend|girlfriend|senior\s+(?:events|director|manager|partner|vice|vp|editor|analyst|consultant|associate|executive|counsel))\b",
+                    " ",
+                    role_low,
+                )
+                age_deceased = any(t in age_raw.lower() for t in ("at death", "deceased", "passed away", "late "))
+                if age_num is not None:
+                    is_minor = age_num < 18
+                    is_senior = (not is_minor) and (not age_deceased) and (age_num >= 55)
+                else:
+                    is_minor = bool(re.search(r"\b(?:child|children|kid|kids|toddler|baby|infant|minor|little\s+boy|little\s+girl)\b", role_clean))
+                    is_senior = (not is_minor) and (not age_deceased) and bool(
+                        re.search(r"\b(?:grandmother|grandfather|grandma|grandpa|elderly|senior\s+citizen|retired|mother-in-law|father-in-law)\b", role_clean)
+                    )
+                first_tok = name.split()[0].lower() if name else ""
+                is_female_role = any(t in role_low for t in ("wife", "mother", "woman", "female", "grandmother", "grandma", "affair partner", "lover", "detective", "attorney", "aunt", "sister")) and "husband" not in role_low
+                is_male_role = any(t in role_low for t in ("husband", "father", "man", "male", "grandfather", "grandpa", "uncle", "brother")) and "wife" not in role_low
+
+                if is_minor:
+                    minors.append({"name": name, "age": age_raw, "role": role})
+                    if first_tok and len(first_tok) >= 3:
+                        minor_match_tokens.add(first_tok)
+                    if "son" in role_low or "brother" in role_low:
+                        minor_match_tokens.update({"brother", "son"})
+                    if "daughter" in role_low or "sister" in role_low:
+                        minor_match_tokens.update({"sister", "daughter"})
+                elif is_senior:
+                    seniors.append({"name": name, "age": age_raw, "role": role})
+                    if first_tok and len(first_tok) >= 3:
+                        senior_match_tokens.add(first_tok)
+                        if is_female_role:
+                            senior_female_tokens.add(first_tok)
+                            adult_female_tokens.discard(first_tok)
+                        if is_male_role:
+                            senior_male_tokens.add(first_tok)
+                            adult_male_tokens.discard(first_tok)
+                    if "grandmother" in role_low or "grandma" in role_low:
+                        senior_female_tokens.update({"grandma", "grandmother"})
+                    if "grandfather" in role_low or "grandpa" in role_low:
+                        senior_male_tokens.update({"grandpa", "grandfather"})
+                else:
+                    adults.append({"name": name, "age": age_raw, "role": role})
+                    if is_female_role and first_tok and len(first_tok) >= 3:
+                        adult_female_tokens.add(first_tok)
+                    if is_male_role and first_tok and len(first_tok) >= 3:
+                        adult_male_tokens.add(first_tok)
+        except Exception:
+            pass
+
+    hook_cues: list[str] = []
+    senior_cues: list[str] = []
+    for fname in ("hook.txt", "opening.txt"):
+        fpath = story_dir / fname
+        if not fpath.exists():
+            continue
+        txt = fpath.read_text(encoding="utf-8")
+        if not hook_cues:
+            for m in re.finditer(
+                r"\b(?:(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen)-year-old\s+(?:daughter|son|child|girl|boy|kid)|(?:little|young)\s+(?:daughter|son|girl|boy|brother|sister|child|children|kids))\b",
+                txt,
+                flags=re.IGNORECASE,
+            ):
+                cue = m.group(0).strip()
+                if cue.lower() not in {c.lower() for c in hook_cues}:
+                    hook_cues.append(cue)
+        if not senior_cues:
+            for m in re.finditer(
+                r"\b(?:(?:[5-9]\d)-year-old\s+(?:mother|father|grandmother|grandfather|woman|man|mother-in-law|father-in-law)|(?:elderly|aging|retired|old)\s+(?:mother|father|grandmother|grandfather|grandma|grandpa|woman|man))\b",
+                txt,
+                flags=re.IGNORECASE,
+            ):
+                cue = m.group(0).strip()
+                if cue.lower() not in {c.lower() for c in senior_cues}:
+                    senior_cues.append(cue)
+        if hook_cues and senior_cues:
+            break
+
+    return {
+        "minors": minors,
+        "adults": adults,
+        "seniors": seniors,
+        "minor_match_tokens": minor_match_tokens,
+        "senior_match_tokens": senior_match_tokens,
+        "senior_female_tokens": senior_female_tokens,
+        "senior_male_tokens": senior_male_tokens,
+        "adult_female_tokens": adult_female_tokens,
+        "adult_male_tokens": adult_male_tokens,
+        "hook_cues": hook_cues,
+        "senior_cues": senior_cues,
+    }
+
+
+def _build_character_visual_rules(frame0_text: str, outfit_hint: str, char_ctx: dict[str, Any] | None) -> str:
+    """Build age-safe character visual rules matching ONLY the characters appearing in Frame 0."""
+    f0_low = frame0_text.lower()
+    ctx = char_ctx or {}
+    minors = ctx.get("minors") or []
+    adults = ctx.get("adults") or []
+    seniors = ctx.get("seniors") or []
+    minor_tokens = ctx.get("minor_match_tokens") or {"child", "children", "kid", "daughter", "son", "brother", "sister", "boy", "girl"}
+    senior_tokens = ctx.get("senior_match_tokens") or {"grandma", "grandmother", "grandpa", "grandfather", "elderly", "senior"}
+    senior_f_tokens = ctx.get("senior_female_tokens") or {"grandma", "grandmother"}
+    senior_m_tokens = ctx.get("senior_male_tokens") or {"grandpa", "grandfather"}
+    adult_f_tokens = ctx.get("adult_female_tokens") or {"mom", "mother", "wife", "woman"}
+    adult_m_tokens = ctx.get("adult_male_tokens") or {"dad", "father", "husband", "man", "uncle"}
+    hook_cues = ctx.get("hook_cues") or []
+    senior_cues = ctx.get("senior_cues") or []
+
+    frame_has_minor = any(re.search(rf"\b{re.escape(tok)}\b", f0_low) for tok in minor_tokens)
+    frame_has_senior = any(re.search(rf"\b{re.escape(tok)}\b", f0_low) for tok in senior_tokens)
+    frame_has_senior_female = any(re.search(rf"\b{re.escape(tok)}\b", f0_low) for tok in senior_f_tokens)
+    frame_has_senior_male = any(re.search(rf"\b{re.escape(tok)}\b", f0_low) for tok in senior_m_tokens)
+    frame_has_young_adult_female = any(
+        re.search(rf"\b{re.escape(tok)}\b", f0_low)
+        for tok in (adult_f_tokens - senior_f_tokens)
+    )
+    adult_males_in_frame = sum(
+        1 for tok in (adult_m_tokens - senior_m_tokens)
+        if re.search(rf"\b{re.escape(tok)}\b", f0_low)
+    )
+    story_has_minors = bool(minors or hook_cues)
+    story_has_seniors = bool(seniors or senior_cues)
+    frame_has_two_adult_men = adult_males_in_frame >= 2 or (not frame_has_minor and not story_has_minors and not frame_has_senior_male)
+
+    include_adult_female = frame_has_young_adult_female or (not frame_has_minor and not frame_has_senior_female)
+    include_adult_male = (adult_males_in_frame >= 1) or (not frame_has_senior_male and not frame_has_minor)
+    lines: list[str] = []
+
+    if adults or minors or seniors:
+        age_notes: list[str] = []
+        for c in adults:
+            nm = c.get("name", "")
+            first = nm.split()[0].lower() if nm else ""
+            if (first and re.search(rf"\b{re.escape(first)}\b", f0_low)) or (
+                ("father" in c.get("role", "").lower() or "husband" in c.get("role", "").lower()) and re.search(r"\b(?:dad|father|husband)\b", f0_low)
+            ) or (
+                ("mother" in c.get("role", "").lower() or "wife" in c.get("role", "").lower()) and re.search(r"\b(?:mom|mother|wife)\b", f0_low)
+            ):
+                age_notes.append(f"{nm} (age {c.get('age') or 'adult'})")
+        for c in seniors:
+            nm = c.get("name", "")
+            first = nm.split()[0].lower() if nm else ""
+            if (first and re.search(rf"\b{re.escape(first)}\b", f0_low)) or any(
+                k in f0_low for k in ("grandma", "grandmother", "grandpa", "grandfather", "mother-in-law", "father-in-law")
+            ):
+                age_notes.append(f"{nm} (age {c.get('age') or 'senior'} — ELDERLY/SENIOR)")
+        for c in minors:
+            nm = c.get("name", "")
+            first = nm.split()[0].lower() if nm else ""
+            r_low = c.get("role", "").lower()
+            if (first and re.search(rf"\b{re.escape(first)}\b", f0_low)) or (
+                ("son" in r_low or "brother" in r_low) and re.search(r"\b(?:brother|son)\b", f0_low)
+            ) or (
+                ("daughter" in r_low or "sister" in r_low) and re.search(r"\b(?:sister|daughter)\b", f0_low)
+            ):
+                age_notes.append(f"{nm} (age {c.get('age') or 'child'} — CHILD/MINOR)")
+        if age_notes:
+            lines.append("- STORY CHARACTER AGES IN THIS SCENE: " + "; ".join(age_notes) + ".")
+    else:
+        if hook_cues and frame_has_minor:
+            lines.append("- STORY CHILD CUES: " + ", ".join(hook_cues[:4]) + ".")
+        if senior_cues and frame_has_senior:
+            lines.append("- STORY SENIOR CUES: " + ", ".join(senior_cues[:4]) + ".")
+
+    if include_adult_female:
+        scope_note = (
+            " (ONLY for the young/adult female lead, NEVER for any child/daughter/minor or elderly/senior woman)"
+            if (story_has_minors or frame_has_minor or story_has_seniors or frame_has_senior)
+            else ""
+        )
+        lines.append(
+            f"- Adult female lead{scope_note}: strikingly beautiful 23-year-old European woman, slim hourglass model figure, "
+            f"1.72m tall, wearing a glamorous short outfit suited to the story setting (such as {outfit_hint}; "
+            "tasteful PG-13 high-fashion glamour, no nudity)."
+        )
+
+    if include_adult_male:
+        if frame_has_two_adult_men:
+            lines.append(
+                "- Adult male lead(s) ONLY (never apply adult height or build to young boys/sons or elderly men): tall, broad-shouldered 30-year-old "
+                "European man/men, 1.86m tall. If TWO adult men are present, dress them distinctly so their roles are visually unmistakable "
+                "(e.g., the husband in tailored suit or crisp formal dress shirt; the other man/lover in casual unbuttoned shirt or relaxed resort/evening wear)."
+            )
+        else:
+            lines.append(
+                "- Adult male lead (ONLY for the single younger adult man/husband — e.g., Dad; there is ONLY ONE younger adult man in this scene, "
+                "NEVER render Brother/son or an elderly grandfather as a 30-year-old man): tall, broad-shouldered 30-year-old European man, 1.86m tall, in dress shirt/suit."
+            )
+
+    if frame_has_senior or story_has_seniors:
+        senior_summary = "; ".join(
+            f"{s['name']} (age {s['age'] or 'senior'})" for s in seniors
+        ) or (", ".join(senior_cues[:4]) if senior_cues else "any elderly/senior parent or grandparent in the scene")
+        lines.append(
+            f"- ELDERLY / SENIOR CHARACTERS (STRICT AGE & MODESTY LOCK): {senior_summary}. "
+            "Strictly depict every senior/elderly character at their exact mature age (natural aging lines, silver/gray hair, mature posture), "
+            "wearing dignified, modest, age-appropriate attire (e.g., tailored cardigan, blazer, collared shirt, trousers, or classic modest dress). "
+            "NEVER make elderly characters look 20–30 years old and NEVER put senior women in mini skirts, camisoles, or revealing outfits."
+        )
+
+    if frame_has_minor or story_has_minors:
+        minor_summary = "; ".join(
+            f"{m['name']} (age {m['age'] or 'child'})" for m in minors
+        ) or (", ".join(hook_cues[:4]) if hook_cues else "any child/son/daughter/minor in the scene")
+        lines.append(
+            f"- CHILDREN / MINORS (STRICT AGE & MODESTY LOCK): {minor_summary}. "
+            "Strictly depict every child/minor at their exact young childhood age, small child height, and youthful facial features, "
+            "wearing modest, wholesome, age-appropriate everyday children's clothes (e.g., casual t-shirt, sweater, jeans, or modest kids' outfit). "
+            "NEVER depict children as adults, teenagers, or models, and NEVER put minors in mini skirts, camisoles, cocktail dresses, or revealing outfits."
+        )
+
+    return "\n".join(lines)
+
+
+SPY_PROXIMITY_RE = re.compile(
+    r"\b(?:distant\s+(?:balcony|house|window|figure)|roadside\s+mailboxes|self-directed|unaware|"
+    r"watching\s+from|watches?\s+from|silently\s+watching|half-closed\s+door|through\s+the\s+(?:crack|doorway)|"
+    r"upper\s+balcony|trees?\s+concealing|dark\s+edge\s+of\s+the\s+driveway|"
+    r"eavesdrop\w*|telephoto\s+voyeur|blurred\s+back-of-head|hiding\s+behind)\b",
+    re.IGNORECASE,
+)
+
+COVERT_DEPTH_GUARD = (
+    "\n\nTELEPHOTO VOYEUR DEPTH, SILHOUETTE & CROSS-AXIS GAZE LOCK (HIGHEST SPATIAL PRIORITY):\n"
+    "- Shoot with a 120mm-135mm telephoto lens at wide aperture (f/1.8) for EXTREME shallow depth-of-field separation.\n"
+    "- FOREGROUND OBSERVER: Occupies ONLY 16-22% of a lower corner as a DARK, HEAVILY OUT-OF-FOCUS (strong bokeh blur) "
+    "PURE BACK-OF-HEAD AND ONE SHOULDER SILHOUETTE behind dark foreground cover (blurred fence post / tree trunk / foliage / dark wooden door slab). "
+    "STRICTLY ZERO PERCENT of the observer's face, cheek, jaw, or mouth is visible at Frame 0 (seen strictly from behind the back of their dark head) "
+    "so the video model can NEVER route distant speakers' lip-sync onto the hidden observer.\n"
+    "- SPEAKING TARGETS (e.g., couple on lit second-story balcony, or two people talking inside a lit kitchen/room): "
+    "RAZOR-SHARP FOCUS, brightly and warmly illuminated, occupying 28-36% of total frame height so their faces, expressions, and talking gestures are crisp.\n"
+    "- CROSS-AXIS FACE-TO-FACE STAGING (ANTI-GAZE-LEAK): Position the two unaware speaking targets rotated 70°-85° TOWARD EACH OTHER "
+    "(near-profile / three-quarter face-to-face across the horizontal left-right axis, perpendicular to the observer's line of sight). "
+    "NEVER line them up side-by-side with chests and faces opened straight toward the camera/foreground, and NEVER let their eyes look toward the foreground, hallway, doorway, staircase, or camera lens.\n"
+    "- Heavy dark blurred foreground cover (30-40% of frame edges) MUST visually signal secret telephoto spying from afar — "
+    "NEVER put the observer in sharp focus and NEVER place both planes at the same focus distance."
+)
+
+
+SOLID_DOOR_RE = re.compile(
+    r"\b(?:solid\s+opaque|zero\s+glass\s+panes|concealed\s+behind\s+the\s+closed|nothing\s+(?:and\s+nobody\s+)?inside\s+is\s+visible|"
+    r"behind\s+the\s+closed\s+(?:front\s+)?door)\b",
+    re.IGNORECASE,
+)
+
+SOLID_DOOR_GUARD = (
+    "\n\nSOLID OPAQUE DOOR LOCK (ZERO GLASS SPOILERS AT FRAME 0):\n"
+    "- The closed front/interior door MUST be a 100% SOLID OPAQUE heavy dark-wood paneled door with STRICTLY ZERO glass panes, "
+    "ZERO translucent glass inserts, ZERO windows, and ZERO glass sidelights beside the frame.\n"
+    "- STRICTLY NOBODY and NOTHING inside behind the closed door may be visible in Frame 0 — the entire doorway surface is completely solid opaque wood."
+)
+
+OPENING_DOOR_RE = re.compile(
+    r"\b(?:door\s+(?:swings?\s+(?:wide\s+)?open|opens?\s+wide|pushes?\s+(?:the\s+)?(?:front\s+)?door)|"
+    r"pushes?\s+(?:the\s+)?(?:front\s+|single-leaf\s+)?door\s+(?:wide\s+)?(?:open|wider))\b",
+    re.IGNORECASE,
+)
+
+UNCROPPED_DOOR_GUARD = (
+    "\n\nFULL UNCROPPED DOORFRAME LOCK (FRAME 0):\n"
+    "- Keep 100% of the ENTIRE opening doorframe (both left and right door jambs, top header, fixed hinge, and door handle) "
+    "FULLY VISIBLE and UNCROPPED inside the rear middle-ground — NEVER crop an opening door half off the left or right border of the image."
+)
+
+
 def build_prompt_from_script(
     idx: str,
     script_text: str,
     cfg: dict[str, Any],
     outfit_hint: str,
+    char_ctx: dict[str, Any] | None = None,
 ) -> str:
     """Build a Frame-0 9:16 image prompt directly from script_XX.txt Frame-0 blueprint and config.json template."""
     img_cfg = cfg.get("topai_image", {})
     template = str(img_cfg.get("prompt_template") or DEFAULT_SCRIPT_IMAGE_TEMPLATE)
     frame0_text = extract_frame0_blueprint(script_text)
-    return template.format(
+    char_rules = _build_character_visual_rules(frame0_text, outfit_hint, char_ctx)
+    prompt = template.format(
         index=idx,
         outfit_hint=outfit_hint,
+        character_visual_rules=char_rules,
         script_text=frame0_text,
     )
+    if SPY_PROXIMITY_RE.search(frame0_text) or SPY_PROXIMITY_RE.search(script_text):
+        prompt = prompt + COVERT_DEPTH_GUARD
+    if SOLID_DOOR_RE.search(frame0_text) or SOLID_DOOR_RE.search(script_text):
+        prompt = prompt + SOLID_DOOR_GUARD
+    if OPENING_DOOR_RE.search(script_text):
+        prompt = prompt + UNCROPPED_DOOR_GUARD
+    return prompt
 
 
 def load_prompts(
@@ -122,20 +433,28 @@ def load_prompts(
     active_cfg = cfg or pm.load_config()
     scripts_dir = story_dir / "scripts"
     prompts: dict[str, str] = {}
+    char_ctx = _extract_story_character_context(story_dir)
 
     json_path = scripts_dir / "image_prompts.json"
+    from_dedicated_json = False
     if not from_scripts and not suffix and json_path.exists():
         data = json.loads(json_path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            if "image_prompts" in data and isinstance(data["image_prompts"], dict):
+                data = data["image_prompts"]
             for k, v in data.items():
-                prompts[str(k).zfill(2)] = str(v)
+                mk = re.search(r"(\d{1,2})", str(k))
+                if mk and str(v).strip():
+                    prompts[f"{int(mk.group(1)):02d}"] = str(v).strip()
         elif isinstance(data, list):
             for idx, item in enumerate(data, start=1):
                 if isinstance(item, dict):
                     k = str(item.get("index", idx)).zfill(2)
-                    prompts[k] = str(item["prompt"])
+                    prompts[k] = str(item["prompt"]).strip()
                 else:
-                    prompts[f"{idx:02d}"] = str(item)
+                    prompts[f"{idx:02d}"] = str(item).strip()
+        if prompts:
+            from_dedicated_json = True
 
     img_cfg = active_cfg.get("topai_image", {})
     outfit_pool = list(img_cfg.get("outfit_pool") or DEFAULT_OUTFIT_POOL)
@@ -143,30 +462,66 @@ def load_prompts(
     shuffled_outfits = list(outfit_pool)
     rng.shuffle(shuffled_outfits)
 
-    built_from_scripts: dict[str, str] = {}
+    final_audit_prompts: dict[str, str] = {}
+    st_path = story_dir / "state.json"
+    story_hook_tags: set[str] = set()
+    if st_path.exists():
+        try:
+            st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+            if isinstance(st_obj.get("hook_tags"), list):
+                story_hook_tags = {str(t).strip().upper() for t in st_obj["hook_tags"] if str(t).strip()}
+        except Exception:
+            pass
+    is_covert_story = bool(story_hook_tags & {"COVERT_PA1", "COVERT_PA2"})
+
     for i in range(1, 11):
         k = f"{i:02d}"
+        script_file = scripts_dir / f"script_{k}{suffix}.txt"
+        script_txt = script_file.read_text(encoding="utf-8") if script_file.exists() else ""
         txt = scripts_dir / f"image_prompt_{k}{suffix}.txt"
         if not from_scripts and k not in prompts and txt.exists():
             prompts[k] = txt.read_text(encoding="utf-8").strip()
+        if k in prompts:
+            # Lightweight spatial safety guards ONLY when dedicated prompt omitted them
+            p_cur = prompts[k]
+            p_low = p_cur.lower()
+            # Avoid stacking a 2nd blurred foreground observer onto a close 50mm 2-shot that already places the observer visibly in focus
+            has_visible_close_twoshot = bool(re.search(r"\b(?:50mm|intimate\s+two-shot|two-shot)\b", p_low)) and ("silhouette" not in p_low)
+            if (is_covert_story or SPY_PROXIMITY_RE.search(p_cur) or SPY_PROXIMITY_RE.search(script_txt)) and "back-of-head" not in p_low and "bokeh" not in p_low:
+                if has_visible_close_twoshot and is_covert_story:
+                    # Rewrite conflicting close 2-shot cues so SV3 renders ONE telephoto observer silhouette, not 2 men
+                    p_cur = re.sub(r"\b50mm\s+prime\b", "135mm f/1.8 telephoto lens", p_cur, flags=re.I)
+                    p_cur = re.sub(r"\bintimate\s+two-shot\b", "deep telephoto covert shot", p_cur, flags=re.I)
+                    p_cur = p_cur + COVERT_DEPTH_GUARD + "\n- CRITICAL: Render ONLY ONE hidden observer (pure dark blurred back-of-head silhouette in lower corner) — NEVER draw a second visible man standing inside the room or doorway."
+                elif not has_visible_close_twoshot:
+                    p_cur = p_cur + COVERT_DEPTH_GUARD
+            if (SOLID_DOOR_RE.search(p_cur) or SOLID_DOOR_RE.search(script_txt)) and "zero glass" not in p_low and "solid opaque" not in p_low:
+                p_cur = p_cur + SOLID_DOOR_GUARD
+            if OPENING_DOOR_RE.search(script_txt) and "uncropped" not in p_low and "both left and right" not in p_low:
+                p_cur = p_cur + UNCROPPED_DOOR_GUARD
+            if "no nudity" not in p_low and "pg-13" not in p_low and any(
+                tok in p_low for tok in ("mini dress", "mini skirt", "mini shorts", "camisole", "cocktail dress", "bodycon")
+            ):
+                p_cur = p_cur.rstrip().rstrip(".") + ", tasteful PG-13 high-fashion glamour, no nudity."
+            prompts[k] = p_cur
+            final_audit_prompts[k] = p_cur
             continue
-        if k not in prompts:
-            script_file = scripts_dir / f"script_{k}{suffix}.txt"
-            if script_file.exists():
-                outfit_hint = shuffled_outfits[(i - 1) % len(shuffled_outfits)]
-                built = build_prompt_from_script(
-                    k,
-                    script_file.read_text(encoding="utf-8"),
-                    active_cfg,
-                    outfit_hint,
-                )
-                prompts[k] = built
-                built_from_scripts[k] = built
+        if script_txt:
+            outfit_hint = shuffled_outfits[(i - 1) % len(shuffled_outfits)]
+            built = build_prompt_from_script(
+                k,
+                script_txt,
+                active_cfg,
+                outfit_hint,
+                char_ctx=char_ctx,
+            )
+            prompts[k] = built
+            final_audit_prompts[k] = built
 
-    if built_from_scripts:
+    if final_audit_prompts:
         prompt_out = f"topai_image_prompts{suffix}.json"
         (scripts_dir / prompt_out).write_text(
-            json.dumps(built_from_scripts, ensure_ascii=False, indent=2),
+            json.dumps(final_audit_prompts, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     return prompts
@@ -216,22 +571,70 @@ def _soften_safety_prompt(prompt: str) -> str:
     return softened
 
 
+_TOPAI_MODELS_LOCK = threading.Lock()
+_TOPAI_MODELS_CACHE: list[dict[str, Any]] | None = None
+_TOPAI_MODELS_AT: float = 0.0
+
+
+def _get_topai_models_cached(api_key: str, ttl_sec: float = 60.0) -> list[dict[str, Any]]:
+    global _TOPAI_MODELS_CACHE, _TOPAI_MODELS_AT
+    now = time.monotonic()
+    with _TOPAI_MODELS_LOCK:
+        if _TOPAI_MODELS_CACHE is not None and (now - _TOPAI_MODELS_AT) < ttl_sec:
+            return _TOPAI_MODELS_CACHE
+    try:
+        models = topai_api.sync_models(api_key, attempts=2)
+    except Exception:
+        with _TOPAI_MODELS_LOCK:
+            return _TOPAI_MODELS_CACHE or []
+    with _TOPAI_MODELS_LOCK:
+        _TOPAI_MODELS_CACHE = models
+        _TOPAI_MODELS_AT = time.monotonic()
+        return models
+
+
+def _is_image_model_healthy(model: dict[str, Any] | None) -> bool:
+    if not (
+        model
+        and model.get("enabled")
+        and not model.get("maintenance")
+        and model.get("server_status") in ("healthy", "active", None)
+    ):
+        return False
+    queue = model.get("queue")
+    if isinstance(queue, dict):
+        proc = int(queue.get("processing") or 0)
+        wait = int(queue.get("waiting") or 0)
+        if proc == 0 and wait >= 3:
+            return False
+    return True
+
+
 def generate_via_topai(
     api_key: str,
     prompt: str,
     out_path: Path,
     cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate a 9:16 PNG via TopAI image API using config.json model_chain (SV3 GPT Image 2.6 Pro first)."""
+    """Generate a 9:16 PNG via TopAI image API using config.json model_chain (skipping stalled queues)."""
     active_cfg = cfg or pm.load_config()
     img_cfg = active_cfg.get("topai_image", {})
     aspect_ratio = str(img_cfg.get("aspect_ratio", "9:16"))
+    queued_max_wait = int(img_cfg.get("queued_max_wait_seconds", 60))
     chain = img_cfg.get("model_chain") or [
         {"model": "gpt-image-2.6-pro", "server": "sv3"},
         {"model": "gpt-image-2.6-pro/image-2", "server": "sv3"},
         {"model": "gpt-image-2.6-pro/image", "server": "sv3"},
         {"model": "gemini-image", "server": "sv7"},
     ]
+
+    # Prefer models whose server queue is healthy (skip stalled processing=0, waiting>=3 queues immediately)
+    models = _get_topai_models_cached(api_key)
+    if models:
+        by_id = {str(m.get("id")): m for m in models if isinstance(m, dict) and m.get("id")}
+        healthy_chain = [spec for spec in chain if _is_image_model_healthy(by_id.get(str(spec["model"])))]
+        if healthy_chain:
+            chain = healthy_chain
 
     last_err: str | None = None
     for spec in chain:
@@ -252,16 +655,23 @@ def generate_via_topai(
                 )
                 if r.status_code >= 400:
                     last_err = f"{mid} HTTP {r.status_code}: {r.text}"
+                    if topai_api._is_key_balance_or_rate_error(last_err):
+                        raise RuntimeError(f"TopAI key balance/rate error: {last_err}")
                     if safety_try == 0 and any(k in r.text.lower() for k in ("safety", "policy", "moderation", "nsfw")):
                         current_prompt = _soften_safety_prompt(current_prompt)
                         continue
                     break
                 gen = r.json()
                 gen_id = gen.get("id")
-                deadline = time.time() + 300
+                t_start = time.time()
+                deadline = t_start + 300
+                queued_deadline = t_start + queued_max_wait
                 while gen.get("status") in ("queued", "processing", "pending", None):
-                    if time.time() > deadline:
+                    now_t = time.time()
+                    if now_t > deadline:
                         raise TimeoutError(f"Image job {gen_id} timed out")
+                    if gen.get("status") in ("queued", "pending", None) and now_t > queued_deadline:
+                        raise TimeoutError(f"Image job {gen_id} stalled in queued status for >{queued_max_wait}s")
                     time.sleep(4)
                     pr = requests.get(f"{BASE_URL}/v1/generations/{gen_id}", headers=topai_api.headers(api_key), timeout=30)
                     if pr.status_code >= 500:
@@ -289,6 +699,8 @@ def generate_via_topai(
                 return {"model": mid, "server": srv, "cost": gen.get("cost"), "id": gen_id, "size": f"{w}x{h}"}
             except Exception as exc:
                 last_err = f"{mid}: {exc}"
+                if topai_api._is_key_balance_or_rate_error(str(exc)):
+                    raise
                 break
 
     raise RuntimeError(f"All TopAI image models failed: {last_err}")
@@ -340,212 +752,6 @@ def generate_via_openai(prompt: str, out_path: Path, api_key: str | None = None)
     return {"model": model, "quality": quality, "size": f"{w}x{h}"}
 
 
-class ChatGPTWebSession:
-    """Persistent browser session automating chatgpt.com image generation (legacy option)."""
-
-    def __init__(self, cfg: dict[str, Any], browser_channel: str | None = None) -> None:
-        web_cfg = cfg.get("chatgpt_web", {})
-        workspace_root = SCRIPT_DIR.parent.parent.parent.parent
-        raw_profile = Path(web_cfg.get("user_data_dir", ".playwright_chatgpt_profile"))
-        self.profile_dir = raw_profile if raw_profile.is_absolute() else (workspace_root / raw_profile)
-        self.url = str(web_cfg.get("url", "https://chatgpt.com/"))
-        self.browser_channel = browser_channel or str(web_cfg.get("browser", "msedge"))
-        self.timeout_seconds = int(web_cfg.get("timeout_seconds", 180))
-        self.login_wait_seconds = int(web_cfg.get("login_wait_seconds", 300))
-        self.new_chat_per_frame = bool(web_cfg.get("new_chat_per_frame", True))
-        self.prompt_prefix = str(web_cfg.get("prompt_prefix", "")).strip()
-        self._pw_ctx = None
-        self._context = None
-        self._page = None
-
-    def __enter__(self) -> ChatGPTWebSession:
-        from playwright.sync_api import sync_playwright
-
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        self._pw_ctx = sync_playwright().start()
-        self._context = self._pw_ctx.chromium.launch_persistent_context(
-            user_data_dir=str(self.profile_dir),
-            channel=self.browser_channel,
-            headless=False,
-            accept_downloads=True,
-            viewport={"width": 1280, "height": 900},
-        )
-        self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
-        self._page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
-        self._wait_until_authenticated_and_ready()
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._context is not None:
-            self._context.close()
-        if self._pw_ctx is not None:
-            self._pw_ctx.stop()
-
-    def _find_composer(self):
-        page = self._page
-        for sel in ("#prompt-textarea", "textarea[name='prompt-textarea']", "div[contenteditable='true']"):
-            loc = page.locator(sel).first
-            try:
-                if loc.count() > 0 and loc.is_visible():
-                    return loc
-            except Exception:
-                continue
-        return None
-
-    def _is_login_required(self) -> bool:
-        page = self._page
-        if "/auth" in page.url:
-            return True
-        for sel in ("[data-testid='login-button']", "button:has-text('Log in')", "a:has-text('Log in')"):
-            try:
-                loc = page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
-                    return True
-            except Exception:
-                continue
-        return False
-
-    def _wait_until_authenticated_and_ready(self) -> None:
-        deadline = time.time() + self.login_wait_seconds
-        warned = False
-        while time.time() < deadline:
-            needs_login = self._is_login_required()
-            composer = self._find_composer()
-            if not needs_login and composer is not None:
-                return
-            if not warned:
-                print(
-                    "[chatgpt_web] Please sign in to ChatGPT (or complete verification) in the opened browser window...",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                warned = True
-            time.sleep(2)
-        raise TimeoutError(f"ChatGPT login/composer was not ready within {self.login_wait_seconds}s.")
-
-    def _snapshot_images(self) -> list[str]:
-        return self._page.evaluate(
-            """() => {
-                const imgs = Array.from(document.querySelectorAll('article img, [data-message-author-role="assistant"] img'));
-                return imgs
-                    .filter(img => {
-                        const src = img.getAttribute('src') || '';
-                        if (!src || src.startsWith('data:image/svg')) return false;
-                        return (img.naturalWidth || 0) >= 256 || src.includes('oaiusercontent') || src.includes('estuary/content');
-                    })
-                    .map(img => img.src);
-            }"""
-        )
-
-    def _latest_assistant_text(self) -> str:
-        return self._page.evaluate(
-            """() => {
-                const turns = document.querySelectorAll('[data-message-author-role="assistant"]');
-                if (!turns.length) return '';
-                return (turns[turns.length - 1].innerText || '').trim();
-            }"""
-        )
-
-    def _is_generating(self) -> bool:
-        try:
-            stop_btn = self._page.locator("button[data-testid='stop-button'], button[aria-label*='Stop']").first
-            return stop_btn.count() > 0 and stop_btn.is_visible()
-        except Exception:
-            return False
-
-    def _download_image_bytes(self, img_src: str, prev_dl_count: int) -> bytes:
-        page = self._page
-        dl_buttons = page.locator("button[aria-label*='Download'], a[download]")
-        try:
-            count = dl_buttons.count()
-            if count > prev_dl_count:
-                with page.expect_download(timeout=15000) as dl_info:
-                    dl_buttons.nth(count - 1).click()
-                dl = dl_info.value
-                dl_path = dl.path()
-                if dl_path and Path(dl_path).exists():
-                    return Path(dl_path).read_bytes()
-        except Exception:
-            pass
-
-        b64 = page.evaluate(
-            """async (url) => {
-                const res = await fetch(url, { credentials: 'include' });
-                if (!res.ok) throw new Error('HTTP ' + res.status);
-                const buf = await res.arrayBuffer();
-                const bytes = new Uint8Array(buf);
-                let bin = '';
-                const chunk = 0x8000;
-                for (let i = 0; i < bytes.length; i += chunk) {
-                    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-                }
-                return btoa(bin);
-            }""",
-            img_src,
-        )
-        return base64.b64decode(b64)
-
-    def generate(self, prompt: str, out_path: Path, is_first: bool = False) -> dict[str, Any]:
-        page = self._page
-        if self.new_chat_per_frame and not is_first:
-            page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
-            self._wait_until_authenticated_and_ready()
-
-        full_prompt = f"{self.prompt_prefix}\n\n{prompt}" if self.prompt_prefix else prompt
-        prev_srcs = set(self._snapshot_images())
-        prev_dl_count = page.locator("button[aria-label*='Download'], a[download]").count()
-
-        composer = self._find_composer()
-        if composer is None:
-            raise RuntimeError("ChatGPT composer element not found.")
-        composer.click()
-        try:
-            composer.fill(full_prompt)
-        except Exception:
-            page.keyboard.insert_text(full_prompt)
-
-        page.wait_for_timeout(400)
-        send_btn = page.locator("button[data-testid='send-button'], button[aria-label*='Send']").first
-        if send_btn.count() > 0 and send_btn.is_visible() and send_btn.is_enabled():
-            send_btn.click()
-        else:
-            page.keyboard.press("Enter")
-
-        deadline = time.time() + self.timeout_seconds
-        seen_src: str | None = None
-        stable_hits = 0
-        idle_after_done_since: float | None = None
-
-        while time.time() < deadline:
-            time.sleep(2)
-            current_srcs = self._snapshot_images()
-            new_srcs = [s for s in current_srcs if s not in prev_srcs]
-            generating = self._is_generating()
-
-            if new_srcs:
-                candidate = new_srcs[-1]
-                if candidate == seen_src:
-                    stable_hits += 1
-                else:
-                    seen_src = candidate
-                    stable_hits = 1
-                if not generating and stable_hits >= 2:
-                    raw = self._download_image_bytes(candidate, prev_dl_count)
-                    w, h = save_png_9_16(raw, out_path)
-                    return {"model": "chatgpt_web", "size": f"{w}x{h}"}
-            elif not generating:
-                reply_txt = self._latest_assistant_text()
-                if reply_txt:
-                    if idle_after_done_since is None:
-                        idle_after_done_since = time.time()
-                    elif time.time() - idle_after_done_since > 8:
-                        raise RuntimeError(f"ChatGPT replied without an image: {reply_txt[:220]}")
-            else:
-                idle_after_done_since = None
-
-        raise TimeoutError(f"ChatGPT web image generation timed out after {self.timeout_seconds}s.")
-
-
 def check_images_status(images_dir: Path, suffix: str = "") -> list[str]:
     """Return list of frame indices ('01'..'10') that fail validators."""
     cfg = pm.load_config()["validation"]
@@ -578,6 +784,128 @@ def check_images_status(images_dir: Path, suffix: str = "") -> list[str]:
     return bad
 
 
+def _run_frame0_vision_gate(
+    images_dir: Path,
+    targets: list[str],
+    prompts: dict[str, str],
+    story_dir: Path,
+    cfg: dict[str, Any],
+    *,
+    suffix: str = "",
+) -> dict[str, Any]:
+    """A1: Lightweight 2-call Vision Gate inspecting 10 Frame-0 images (2 strips of 5) BEFORE video rendering."""
+    from PIL import ImageDraw
+
+    oa = cfg.get("openai", {})
+    base_url = str(oa.get("base_url") or "").rstrip("/")
+    model = str(oa.get("audit_model") or oa.get("default_model") or "gpt-6.2-sol")
+    api_key = ""
+    try:
+        api_key = load_openai_api_key()
+    except Exception:
+        return {"ok": True, "skipped": True, "reason": "missing_openai_key", "failed_frames": []}
+    if not base_url or not api_key:
+        return {"ok": True, "skipped": True, "reason": "missing_openai_cfg", "failed_frames": []}
+
+    hook_tags: list[str] = ["STANDARD"]
+    st_p = story_dir / "state.json"
+    if st_p.exists():
+        try:
+            st = json.loads(st_p.read_text(encoding="utf-8"))
+            if isinstance(st.get("hook_tags"), list) and st["hook_tags"]:
+                hook_tags = [str(t).strip().upper() for t in st["hook_tags"] if str(t).strip()]
+        except Exception:
+            pass
+
+    gate_dir = images_dir / "_vision_gate"
+    gate_dir.mkdir(parents=True, exist_ok=True)
+    existing_targets = [k for k in targets if (images_dir / f"frame_{k}{suffix}.png").exists()]
+    if not existing_targets:
+        return {"ok": True, "skipped": True, "reason": "no_images", "failed_frames": []}
+
+    batches = [existing_targets[i : i + 5] for i in range(0, len(existing_targets), 5)]
+    failed: dict[str, dict[str, str]] = {}
+    batch_reports: list[dict[str, Any]] = []
+
+    for bi, batch in enumerate(batches, start=1):
+        tw, th = 320, 568
+        canvas = Image.new("RGB", (tw * len(batch), th), (16, 16, 16))
+        for col_i, k in enumerate(batch):
+            im = Image.open(images_dir / f"frame_{k}{suffix}.png").convert("RGB").resize((tw, th))
+            d = ImageDraw.Draw(im)
+            d.rectangle([0, 0, 120, 32], fill=(0, 0, 0))
+            d.text((8, 7), f"FRAME #{k}", fill=(255, 255, 0))
+            canvas.paste(im, (col_i * tw, 0))
+        strip_path = gate_dir / f"gate_strip_{bi}{suffix}.jpg"
+        canvas.save(strip_path, quality=86)
+        b64 = base64.b64encode(strip_path.read_bytes()).decode("ascii")
+
+        brief = "\n".join(f"- #{k}: {prompts.get(k, '')[:260]}" for k in batch)
+        prompt = (
+            f"You are a strict Frame-0 Quality Gate checking {len(batch)} vertical 9:16 opening photographs "
+            f"BEFORE expensive video rendering. Active hook tags: {hook_tags}.\n"
+            f"Intended Frame-0 summaries:\n{brief}\n\n"
+            "Flag ONLY SEVERE visible blockers that will ruin the 15s video:\n"
+            "1) Minor/child (<18) rendered as an adult/teenager or in revealing outfit.\n"
+            "2) Elderly/senior (55+) rendered as a 20-30yo young model.\n"
+            "3) Character staring directly into the camera lens.\n"
+            "4) Severe broken car seating/window clipping, glass front door or ajar/peeking door spoiling hidden people at Frame 0 (for DOOR_REVEAL), "
+            "missing background big screen (for BIG_SCREEN), missing dark blurred back-of-head foreground silhouette OR duplicate observer (both blurred silhouette AND sharp standing man in room) OR unaware single target standing front-facing straight toward the doorway/camera instead of rotated 85-100 degrees sideways in profile (for COVERT_PA1/PA2), "
+            "or glaring bright white phone screen aimed straight at camera lens (for PHONE_PROOF).\n"
+            "5) Severe anatomy deformity (extra hands/limbs), split-screen/collage, or gibberish overlay text.\n"
+            "6) Unnatural, fused, extra-fingered, or stiffly distorted hand grabbing/holding another character's arm or shoulder.\n"
+            "Do NOT flag minor stylistic variations. Return STRICT JSON ONLY:\n"
+            '{"results": [{"frame": "01", "status": "OK|SEVERE", "reason": "<short reason>", "fix": "<1 concise visual fix instruction if SEVERE else empty>"}]}'
+        )
+        payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                }
+            ],
+            "max_tokens": 500,
+        }
+        try:
+            r = requests.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=60,
+            )
+            r.raise_for_status()
+            txt = r.json()["choices"][0]["message"]["content"]
+            m = re.search(r"\{.*\}", txt, re.DOTALL)
+            parsed = json.loads(m.group(0)) if m else {"results": []}
+            batch_reports.append({"batch": bi, "frames": batch, "raw": parsed})
+            for item in parsed.get("results") or []:
+                fk = str(item.get("frame") or "").strip().lstrip("#").zfill(2)
+                if fk in batch and str(item.get("status") or "").upper() == "SEVERE":
+                    failed[fk] = {
+                        "reason": str(item.get("reason") or "severe_frame0_defect")[:160],
+                        "fix": str(item.get("fix") or "Fix the severe visual defect strictly matching the prompt.")[:200],
+                    }
+        except Exception as exc:
+            batch_reports.append({"batch": bi, "frames": batch, "error": str(exc)[:160]})
+
+    gate_out = {
+        "ok": len(failed) == 0,
+        "hook_tags": hook_tags,
+        "checked_count": len(existing_targets),
+        "failed_frames": sorted(failed.keys()),
+        "failures": failed,
+        "batches": batch_reports,
+    }
+    (story_dir / f"frame0_vision_gate{suffix}.json").write_text(
+        json.dumps(gate_out, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return gate_out
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     cfg = pm.load_config()
     runs_dir = pm.get_runs_dir(cfg)
@@ -598,116 +926,141 @@ def cmd_generate(args: argparse.Namespace) -> int:
     targets = [f"{int(x):02d}" for x in args.indices] if args.indices else [f"{i:02d}" for i in range(1, 11)]
     generated: dict[str, Any] = {}
 
-    if args.provider == "chatgpt_web":
-        with ChatGPTWebSession(cfg, browser_channel=args.browser) as session:
-            first_call = True
-            for k in targets:
-                out_path = images_dir / f"frame_{k}{suffix}.png"
-                if out_path.exists() and not args.force:
+    provider = args.provider
+    if provider == "auto":
+        provider = str(cfg.get("topai_image", {}).get("default_provider", "topai")).lower()
+    openai_key: str | None = None
+    topai_keys: list[str] = []
+    if provider in ("openai", "auto"):
+        try:
+            openai_key = load_openai_api_key()
+        except Exception:
+            if provider == "openai":
+                raise
+    if provider in ("topai", "auto"):
+        topai_keys = topai_api.load_api_keys()
+
+    m_sid = re.search(r"(\d+)$", str(args.story_id))
+    story_num = int(m_sid.group(1)) if m_sid else 0
+
+    def _topai_keys_for_frame(k_idx: str) -> list[str]:
+        if len(topai_keys) <= 1:
+            return topai_keys
+        try:
+            f_num = int(k_idx)
+        except ValueError:
+            f_num = 0
+        offset = (story_num + f_num) % len(topai_keys)
+        return topai_keys[offset:] + topai_keys[:offset]
+
+    def _run_topai_multi(k_idx: str, p_text: str, dest: Path) -> dict[str, Any]:
+        if not topai_keys:
+            raise RuntimeError("Missing TopAI API key for image generation.")
+        last_exc: Exception | None = None
+        for tk in _topai_keys_for_frame(k_idx):
+            try:
+                return generate_via_topai(tk, p_text, dest, cfg=cfg)
+            except Exception as exc:
+                last_exc = exc
+                if topai_api._is_key_balance_or_rate_error(str(exc)):
                     continue
-                prompt = prompts.get(k)
-                if not prompt:
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    use_topai_fallback = (
+        provider == "auto"
+        and str(cfg.get("openai", {}).get("image_provider_fallback", "topai")).lower() == "topai"
+    )
+    openai_blocked = False
+    max_workers = max(
+        1,
+        min(
+            int(args.workers if getattr(args, "workers", None) is not None else cfg.get("topai_image", {}).get("parallel_workers", 6)),
+            10,
+        ),
+    )
+
+    def _gen_single(k_idx: str, p_text: str, dest: Path) -> dict[str, Any]:
+        nonlocal openai_blocked
+        if provider == "topai" or (openai_blocked and use_topai_fallback):
+            return _run_topai_multi(k_idx, p_text, dest)
+        if openai_key is not None and not openai_blocked:
+            try:
+                return generate_via_openai(p_text, dest, api_key=openai_key)
+            except Exception as exc:
+                err_low = str(exc).lower()
+                if use_topai_fallback and topai_keys and (
+                    "credit_balance_exhausted" in err_low
+                    or "insufficient_quota" in err_low
+                    or "http 429" in err_low
+                ):
+                    openai_blocked = True
+                    return _run_topai_multi(k_idx, p_text, dest)
+                raise
+        if use_topai_fallback and topai_keys:
+            return _run_topai_multi(k_idx, p_text, dest)
+        raise RuntimeError("No usable image provider available.")
+
+    todo = [
+        k for k in targets
+        if not (images_dir / f"frame_{k}{suffix}.png").exists() or args.force
+    ]
+    if todo:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(todo))) as pool:
+            futs = {}
+            for k in todo:
+                p_txt = prompts.get(k)
+                if not p_txt:
                     generated[k] = {"error": f"Missing prompt for {k}"}
                     continue
-                generated[k] = session.generate(prompt, out_path, is_first=first_call)
-                first_call = False
-
-            for retry in range(1, max_retries + 1):
-                bad = [k for k in check_images_status(images_dir, suffix=suffix) if k in targets]
-                if not bad:
-                    break
-                for k in bad:
-                    prompt = prompts.get(k, "")
-                    if not prompt:
-                        continue
-                    varied_prompt = f"{prompt} Distinct camera angle variation #{retry}, unique foreground framing and lighting contrast."
-                    out_path = images_dir / f"frame_{k}{suffix}.png"
-                    generated[k] = session.generate(varied_prompt, out_path, is_first=first_call)
-                    first_call = False
-    else:
-        provider = args.provider
-        if provider == "auto":
-            provider = str(cfg.get("topai_image", {}).get("default_provider", "topai")).lower()
-        openai_key: str | None = None
-        topai_key: str | None = None
-        if provider in ("openai", "auto"):
-            try:
-                openai_key = load_openai_api_key()
-            except Exception:
-                if provider == "openai":
-                    raise
-        if provider in ("topai", "auto"):
-            topai_key = topai_api.load_api_key()
-
-        use_topai_fallback = (
-            provider == "auto"
-            and str(cfg.get("openai", {}).get("image_provider_fallback", "topai")).lower() == "topai"
-        )
-        openai_blocked = False
-        max_workers = max(
-            1,
-            min(
-                int(args.workers if getattr(args, "workers", None) is not None else cfg.get("topai_image", {}).get("parallel_workers", 3)),
-                10,
-            ),
-        )
-
-        def _gen_single(p_text: str, dest: Path) -> dict[str, Any]:
-            nonlocal openai_blocked
-            if provider == "topai" or (openai_blocked and use_topai_fallback):
-                if topai_key is None:
-                    raise RuntimeError("Missing TopAI API key for image generation.")
-                return generate_via_topai(topai_key, p_text, dest, cfg=cfg)
-            if openai_key is not None and not openai_blocked:
+                futs[pool.submit(_gen_single, k, p_txt, images_dir / f"frame_{k}{suffix}.png")] = k
+            for fut in as_completed(futs):
+                k = futs[fut]
                 try:
-                    return generate_via_openai(p_text, dest, api_key=openai_key)
+                    generated[k] = fut.result()
                 except Exception as exc:
-                    err_low = str(exc).lower()
-                    if use_topai_fallback and topai_key is not None and (
-                        "credit_balance_exhausted" in err_low
-                        or "insufficient_quota" in err_low
-                        or "http 429" in err_low
-                    ):
-                        openai_blocked = True
-                        return generate_via_topai(topai_key, p_text, dest, cfg=cfg)
-                    raise
-            if use_topai_fallback and topai_key is not None:
-                return generate_via_topai(topai_key, p_text, dest, cfg=cfg)
-            raise RuntimeError("No usable image provider available.")
+                    generated[k] = {"error": str(exc)}
 
-        todo = [
-            k for k in targets
-            if not (images_dir / f"frame_{k}{suffix}.png").exists() or args.force
-        ]
-        if todo:
-            with ThreadPoolExecutor(max_workers=min(max_workers, len(todo))) as pool:
-                futs = {}
-                for k in todo:
-                    p_txt = prompts.get(k)
-                    if not p_txt:
-                        generated[k] = {"error": f"Missing prompt for {k}"}
+    for retry in range(1, max_retries + 1):
+        bad = [k for k in check_images_status(images_dir, suffix=suffix) if k in targets]
+        if not bad:
+            break
+        for k in bad:
+            prompt = prompts.get(k, "")
+            if not prompt:
+                continue
+            varied_prompt = f"{prompt}\nDistinct camera angle variation #{retry}, unique foreground framing and lighting contrast."
+            try:
+                generated[k] = _gen_single(k, varied_prompt, images_dir / f"frame_{k}{suffix}.png")
+            except Exception as exc:
+                generated[k] = {"error": str(exc)}
+
+    # A1: Frame-0 Vision Gate (2 lightweight calls for 10 images) -> auto-regen ONLY SEVERE frames BEFORE video rendering
+    if bool(cfg.get("topai_image", {}).get("vision_gate_enabled", True)):
+        vg_max = max(0, int(cfg.get("topai_image", {}).get("vision_gate_max_retries", 1)))
+        gate_res = _run_frame0_vision_gate(images_dir, targets, prompts, story_dir, cfg, suffix=suffix)
+        for vg_try in range(1, vg_max + 1):
+            vg_bad = gate_res.get("failed_frames") or []
+            if not vg_bad:
+                break
+            failures = gate_res.get("failures") or {}
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(vg_bad))) as pool:
+                vg_futs = {}
+                for k in vg_bad:
+                    base_p = prompts.get(k, "")
+                    if not base_p:
                         continue
-                    futs[pool.submit(_gen_single, p_txt, images_dir / f"frame_{k}{suffix}.png")] = k
-                for fut in as_completed(futs):
-                    k = futs[fut]
+                    fix_note = str((failures.get(k) or {}).get("fix") or "")
+                    fixed_p = f"CRITICAL VISUAL FIX: {fix_note}\n\n{base_p}" if fix_note else base_p
+                    vg_futs[pool.submit(_gen_single, k, fixed_p, images_dir / f"frame_{k}{suffix}.png")] = k
+                for fut in as_completed(vg_futs):
+                    k = vg_futs[fut]
                     try:
                         generated[k] = fut.result()
                     except Exception as exc:
                         generated[k] = {"error": str(exc)}
-
-        for retry in range(1, max_retries + 1):
-            bad = [k for k in check_images_status(images_dir, suffix=suffix) if k in targets]
-            if not bad:
-                break
-            for k in bad:
-                prompt = prompts.get(k, "")
-                if not prompt:
-                    continue
-                varied_prompt = f"{prompt}\nDistinct camera angle variation #{retry}, unique foreground framing and lighting contrast."
-                try:
-                    generated[k] = _gen_single(varied_prompt, images_dir / f"frame_{k}{suffix}.png")
-                except Exception as exc:
-                    generated[k] = {"error": str(exc)}
+            gate_res = _run_frame0_vision_gate(images_dir, vg_bad, prompts, story_dir, cfg, suffix=suffix)
 
     remaining_bad = [k for k in check_images_status(images_dir, suffix=suffix) if k in targets]
     if export_dir is not None and bool(cfg.get("export", {}).get("export_images_folder", True)):
@@ -743,9 +1096,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("generate")
     g.add_argument("--story-id", required=True)
-    g.add_argument("--provider", choices=["topai", "auto", "openai", "chatgpt_web"], default="topai")
-    g.add_argument("--browser", choices=["msedge", "chrome"], default=None)
-    g.add_argument("--workers", type=int, default=None, help="Parallel TopAI image workers (default 3)")
+    g.add_argument("--provider", choices=["topai", "auto", "openai"], default="topai")
+    g.add_argument("--workers", type=int, default=None, help="Parallel TopAI image workers (default 6)")
     g.add_argument("--from-scripts", action="store_true", help="Always build prompts from scripts/script_XX.txt")
     g.add_argument("--suffix", default="", help="Optional filename suffix e.g. '-ver 2'")
     g.add_argument("--indices", nargs="*")

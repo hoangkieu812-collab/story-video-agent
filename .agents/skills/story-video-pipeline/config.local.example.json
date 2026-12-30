@@ -1,6 +1,13 @@
 {
-  "topai_api_key": "YOUR_TOPAI_API_KEY",
+  "mgmuse_api_key": "YOUR_MGMUSE_API_KEY",
+  "mgmuse_api_keys": [
+    "YOUR_MGMUSE_API_KEY"
+  ],
+  "topai_api_keys": [
+    "YOUR_TOPAI_API_KEY_1"
+  ],
   "openai_api_key": "YOUR_OPENAI_API_KEY",
   "cms_username": "YOUR_CMS_USERNAME",
-  "cms_password": "YOUR_CMS_PASSWORD"
+  "cms_password": "YOUR_CMS_PASSWORD",
+  "export_base_dir": ""
 }

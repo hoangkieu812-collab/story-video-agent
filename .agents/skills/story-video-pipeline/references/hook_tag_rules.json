@@ -1,0 +1,126 @@
+{
+  "version": "1.0",
+  "description": "Tag-scoped modular rules injected ONLY when a hook carries the matching tag (prevents cross-bleed and cuts ~40% prompt bloat on STANDARD hooks).",
+  "allowed_tags": [
+    "STANDARD",
+    "COVERT_PA2",
+    "COVERT_PA1",
+    "SHOULDER_TOUCH",
+    "DOOR_REVEAL",
+    "BIG_SCREEN",
+    "PHONE_PROOF",
+    "PHONE_CALL",
+    "CAR_SCENE",
+    "CHILD_MINOR",
+    "SENIOR",
+    "INNER_VO",
+    "SKIP_HOOK"
+  ],
+  "tags": {
+    "COVERT_PA2": {
+      "label": "Covert observation with observer twist/reaction (PA2)",
+      "image_rules": [
+        "COVERT PA2 ALL-10 OVERRIDE: ALL 10 variants ('01'-'10') MUST use this telephoto covert silhouette framing (override B5's 50mm intimate 2-shot rule; NEVER place the hidden observer visibly standing in sharp focus inside the room alongside a blurred silhouette).",
+        "COVERT PA2 SMALL CORNER SILHOUETTE (120-135mm f/1.8): Tuck the hidden observer strictly into ONLY 14-18% of a lower corner as a DARK, HEAVILY BLURRED (strong bokeh) PURE BACK-OF-HEAD AND ONE-SHOULDER SILHOUETTE behind dark foreground cover (blurred door slab, foliage, or doorframe) — NEVER let the observer fill 35-40% of the frame edge, and show STRICTLY 0% of the observer's face, cheek, ear profile, jaw, or mouth at Frame 0 so remote phone voices can NEVER animate the observer's lips. Keep observer's hands completely out of view (NEVER resting on or gripping a doorknob).",
+        "COVERT TARGETS CROSS-AXIS & SINGLE-TARGET SIDE-PROFILE LOCK: For TWO unaware speaking targets, frame them razor-sharp at 28-36% height rotated 70-85 degrees face-to-face across the left-right axis. For a SINGLE unaware target on a phone call (e.g. wife alone in bathroom), rotate their ENTIRE torso, shoulders, and face 85-100 degrees SIDEWAYS in true side-profile facing LEFT or RIGHT toward the side wall/sink/vanity with the black smartphone held UP AT THEIR EAR — STRICTLY NEVER front-facing with chest/face squared toward the doorway or camera (prevents staring straight at camera/observer)."
+      ],
+      "video_rules": [
+        "COVERT PA2 STATIC LENS & ANTI-LIPSYNC LOCK (00.00-09.50s): Camera and focal plane MUST remain 100% static and locked-off from 00.00s to 09.50s (ZERO zoom, ZERO push-in, ZERO rack-focus before 09.50s). Keep focus razor-sharp on the unaware speaking target(s) during 00.00-09.50s while the small lower-corner foreground observer stays a 100% FROZEN, motionless dark blurred pure back-of-head silhouette (ZERO head turn, ZERO cheek/jaw visible until 09.50s). When remote phone audio plays, label it '(Distant, high-pitched tinny muffled MALE/FEMALE voice crackling through the target's phone speaker; foreground observer stays 100% frozen pure back-of-head, zero movement)'. Unaware speakers keep head/eyes locked strictly sideways into the room (NEVER turning toward doorway, foreground, or camera).",
+        "COVERT PA2 TURN & REAL-ROOM HALLWAY WHISPER (09.50-15.00s): Only at 09.50s execute a smooth rack-focus to the foreground as the observer turns slightly into a dim three-quarter side profile (free hands hang naturally out of view — NEVER resting on or gripping the doorknob). Only show the observer holding their own smartphone if the hook explicitly involves reading/recording on their phone; otherwise keep the observer empty-handed (do NOT mention 'phone' in Beat 4 when the observer is simply eavesdropping, so the video model never applies the telephone voice filter to Beat 4!). Format Beat 4 as real spoken dialogue aloud under their breath (NOT '→ himself' or 'voiceover'): describe 'his/her lips barely part as they speak aloud softly under their breath in the quiet hallway' with voice tag '(Close-mic, deep natural baritone MALE / soft FEMALE spoken whisper aloud in the quiet hallway — raw real-room human voice, ZERO telephone filter, completely distinct speaker from the distant phone)'."
+      ]
+    },
+    "COVERT_PA1": {
+      "label": "Pure covert eavesdrop with zero observer lines (PA1)",
+      "image_rules": [
+        "COVERT PA1 ALL-10 OVERRIDE: ALL 10 variants ('01'-'10') MUST use this telephoto covert silhouette framing (override B5's 50mm intimate 2-shot rule; NEVER place the observer visibly standing in sharp focus inside the room).",
+        "COVERT PA1 TELEPHOTO VOYEUR (120-135mm f/1.8): Tuck the hidden observer into 14-18% of a lower corner as a dark, heavily blurred pure back-of-head/door-crack silhouette with 0% face, jaw, or mouth visible (hands out of view, never on doorknob). Frame unaware target(s) razor-sharp at 28-36% height: 2 targets rotated 70-85 degrees face-to-face across left-right axis, or 1 single target on phone rotated 85-100 degrees sideways in true side-profile facing the side wall (NEVER front-facing toward doorway/camera)."
+      ],
+      "video_rules": [
+        "COVERT PA1 LOCKED-OFF CAMERA: Hold one static locked-off telephoto shot on the unaware speaking target(s) for all 15 seconds (no cut, no push-in past the doorframe). The foreground observer remains a silent blurred silhouette with 0 spoken lines, and unaware speakers keep eyes strictly inside the room away from the door/observer."
+      ]
+    },
+    "SHOULDER_TOUCH": {
+      "label": "Unseen person touches target shoulder from behind",
+      "image_rules": [
+        "SHOULDER-TOUCH NEGATIVE SPACE: Position the target character slightly offset inside the frame with clear open space behind their back (well clear of walls and frame edges) so an off-screen hand can physically enter strictly from behind their back."
+      ],
+      "video_rules": [
+        "SHOULDER-TOUCH GEOMETRY & EYELINES (10.00-15.00s): An off-screen hand enters strictly from BEHIND the target's back/far shoulder (owner's body stays outside the frame). The target freezes with head and eyes locked rigidly FORWARD on their conversation partner (never glancing backward before asking who is behind them). Simultaneously, the partner's eyes snap PAST the target's shoulder toward the space behind the target in sudden shock while staying silent with mouth closed."
+      ]
+    },
+    "DOOR_REVEAL": {
+      "label": "Closed door/gate opens at climax to reveal surprise arrival",
+      "image_rules": [
+        "MAX 3 PEOPLE TOTAL (FRAME-0 MAX 2 PEOPLE LOCK): Because a surprise newcomer enters through the door at 09.00-10.50s (+1 character), Frame 0 MUST show AT MOST 2 visible characters on screen (2 at Frame 0 + 1 entering at doorway = 3 total — override B5's 3-shot variants 04-08 so DOOR_REVEAL never puts 3 people at Frame 0 and creates a crowded 4-character scene).",
+        "SOLID OPAQUE UNCROPPED DOOR: Frame a 100% solid opaque heavy dark-wood single-leaf door (zero glass panes, zero windows, zero sidelights, nothing visible behind it) with 100% of the entire doorframe (both left and right jambs, top header, fixed hinge, and handle) fully uncropped inside the rear middle-ground between the two speakers. Position the reacting character angled 60-90 degrees sideways and 1.5-2 meters clear of the door edge.",
+        "CONCEALED NEWCOMER OMISSION LOCK: NEVER mention the name, age, appearance, or clothing of any character hidden behind the closed door inside IMAGE_PROMPTS_JSON (describe ONLY the characters physically visible at 00.00s; mentioning a concealed person causes image models to crack the door open at Frame 0)."
+      ],
+      "video_rules": [
+        "NATURAL DOOR REVEAL, WARM-LIT NEWCOMER & SUBTLE 1s REACTION (09.00-15.00s): Keep room furniture and layout strictly fixed throughout all 15 seconds (no new tables or furniture spawning mid-clip). Around 09.00-10.50s, the solid single-leaf door swings smoothly INWARD and opens wide into a WARMLY LIT interior room behind it (once opened, the door stays wide open through 15.00s and NEVER swings shut — do NOT require a hand gripping the closed door beforehand). WARM-LIT NEWCOMER CUE (ANTI-GHOST LOCK): NEVER use vague or spooky terms like 'unfamiliar figure', 'unidentified person', 'shadowy figure', or 'stranger' (which cause video models to generate blurry horror-movie ghosts of random gender). Instead, ALWAYS specify the newcomer's exact consistent gender matching the hook plus normal natural everyday realism in 1 crisp phrase across all 10 scripts (e.g., 'a composed 30-year-old man in a crisp collared shirt steps cleanly into the warmly lit doorway' — avoiding forbidden words 'wearing'/'dress'/'blouse'). Keep Beat 4 reactions cinematic and restrained: the reacting character holds their natural shoulder axis and gives only a brief subtle 20-35 degree head/eye glance (~1 second) toward the doorway before returning gaze naturally to their partner (avoid exaggerated wide head-twists or camera-lens stares)."
+      ]
+    },
+    "BIG_SCREEN": {
+      "label": "Large public projector/ballroom/stage screen reveal",
+      "image_rules": [
+        "VISIBLE BACKGROUND SCREEN IN FRAME 0: Frame a large, clearly visible venue projection screen, ballroom LED wall, or stage display directly in the background behind the speakers so the climax reveal has a grounded physical surface (choose the main hall/ballroom rather than a mirrored foyer or screenless corridor)."
+      ],
+      "video_rules": [
+        "BIG-SCREEN REVEAL 2-BEAT REACTION (10.00-15.00s): Keep overall room/ballroom lighting steady while ONLY the background screen surface shifts to display the shocking image/message. Split reaction cleanly: first (10.0-12.0s) the target's eyes snap up/back onto the screen as color drains from their face; then (12.0-15.0s) their eyes snap directly back to their partner while staying silent with mouth closed."
+      ]
+    },
+    "PHONE_PROOF": {
+      "label": "Showing or viewing photo/text proof on a smartphone",
+      "image_rules": [
+        "INWARD-ANGLED BLACK SMARTPHONE: Keep any smartphone held naturally in hand with its dim screen angled strictly INWARD toward the reader (showing only the matte dark phone back or narrow angled edge to camera — avoid turning a bright white readable screen straight toward the camera lens)."
+      ],
+      "video_rules": [
+        "NATURAL PHONE PROOF REVEAL: Tilt the dim black smartphone naturally inward toward the recipient's eyes (never face a glowing text screen outward toward the camera lens) and let the recipient's shocked facial reaction sell the reveal. Keep the device a sleek black smartphone throughout (never morph it into paper, a book, or a physical object). If showing a printed physical photograph/document, explicitly state what image is printed on it."
+      ]
+    },
+    "PHONE_CALL": {
+      "label": "Live phone call, speakerphone, or voicemail audio",
+      "image_rules": [
+        "PHONE CALL READY POSITION: Place the black smartphone ALREADY held naturally at the caller's ear (or held cleanly in front of them for speakerphone) in Frame 0 so call audio begins seamlessly without raise-to-ear lag."
+      ],
+      "video_rules": [
+        "REMOTE PHONE VOICE LOCK: Label every remote voice explicitly as '(Clear MALE/FEMALE voice through the phone)'. While remote phone/speakerphone audio plays, EVERY on-screen character keeps their mouth strictly closed and reacts silently by listening. If the caller speaks into a handset, ensure the phone is already at their ear before the first word."
+      ]
+    },
+    "CAR_SCENE": {
+      "label": "Confrontation beside or involving a parked vehicle",
+      "image_rules": [
+        "OPEN-AIR VEHICLE STAGING: Stage all speaking characters standing clearly OUTSIDE beside the parked vehicle (curb, driveway, beside an open car door) or through ONE open window on the camera side so faces, eyelines, and body proportions stay completely clear and natural (avoid squeezing 3 people seated behind closed night car windows)."
+      ],
+      "video_rules": [
+        "CAR-SIDE CONTINUITY: Keep characters grounded beside the parked car or open door with clear unobstructed sightlines and natural posture."
+      ]
+    },
+    "CHILD_MINOR": {
+      "label": "Living child/minor (<18) physically appears in scene",
+      "image_rules": [
+        "STRICT CHILD/MINOR AGE & MODESTY LOCK: For EVERY child/minor (<18) physically present in Frame 0, explicitly attach their exact first name, exact young childhood age, small child height, youthful child face, and modest everyday kids' clothing (casual t-shirt, sweater, jeans, or modest kids' outfit) directly inside their character description. Avoid generic unaged labels like 'Brother' or 'Sister'. Apply glamorous adult styling exclusively to adult leads."
+      ],
+      "video_rules": [
+        "CHILD NAME CONSISTENCY: Always address and label each child by their exact first name (never vague 'Brother'/'Sister'), keeping gestures and emotional reactions age-authentic."
+      ]
+    },
+    "SENIOR": {
+      "label": "Living elderly/senior (55+) physically appears in scene",
+      "image_rules": [
+        "STRICT SENIOR AGE & MODESTY LOCK: For EVERY senior/elderly character (55+) physically present in Frame 0, explicitly specify their mature age, natural aging lines, silver/gray hair, and dignified modest attire (tailored blazer, cardigan, collared shirt, trousers, or classic modest dress) directly on that character."
+      ],
+      "video_rules": [
+        "SENIOR CHARACTER CONTINUITY: Match mature, composed posture and vocal cadence to the senior character throughout."
+      ]
+    },
+    "INNER_VO": {
+      "label": "Unspoken inner thought or silent text-readout voiceover",
+      "image_rules": [
+        "CONTEMPLATIVE SIGHTLINE: Frame the thinking character with a clean dramatic sightline toward the room, door, or phone so their silent closing contemplation reads powerfully on camera."
+      ],
+      "video_rules": [
+        "CLOSED-MOUTH VOICEOVER (INNER THOUGHT / SILENT TEXT): When the final beat is a private unspoken thought or silent message readout that would sound unnatural spoken aloud to the person standing there, format it as '(Clear MALE/FEMALE VOICEOVER inner thought; actor's mouth stays 100% CLOSED in silent dread/contemplation, eyes fixed on the distance/door/phone)' rather than direct dialogue toward a bystander."
+      ]
+    }
+  }
+}

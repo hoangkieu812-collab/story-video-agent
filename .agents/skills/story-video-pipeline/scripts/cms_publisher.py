@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import html
 import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urljoin
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -320,11 +322,42 @@ def _extract_chapter1_link(page: Any, title: str | None = None, ch1_heading: str
     raise RuntimeError("Could not extract a valid Chapter 1 link from the Posts table.")
 
 
+@contextmanager
+def _cms_publish_lock(runs_dir: Path, timeout_sec: float = 300.0) -> Iterator[None]:
+    """Serialize Playwright CMS publishing across parallel batch slots to prevent browser storms and row collisions."""
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = runs_dir / ".cms_publish.lock"
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()}".encode("utf-8"))
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 300.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
+                lock_path.unlink(missing_ok=True)
+                continue
+            time.sleep(0.5)
+    try:
+        yield
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+
 def publish_story(
     story_id: str,
     image_name: str = "frame_01.png",
     browser_channel: str = "msedge",
-    headless: bool = False,
+    headless: bool | None = None,
     skip_image: bool = False,
     update_slug_only: bool = False,
 ) -> dict[str, Any]:
@@ -334,45 +367,47 @@ def publish_story(
     cfg = pm.load_config()
     cms_cfg = cfg["cms"]
     runs_dir = pm.get_runs_dir(cfg)
+    effective_headless = bool(cms_cfg.get("headless", False)) if headless is None else bool(headless)
     title, full_story, img_path = resolve_story_inputs(
         cfg, runs_dir, story_id, image_name, skip_image=(skip_image or update_slug_only)
     )
     slug_prefix = _get_story_slug_prefix(story_id, cms_cfg)
     ch1_heading = _extract_chapter1_heading(full_story)
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(channel=browser_channel, headless=headless)
-        context = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
-        page = context.new_page()
+    with _cms_publish_lock(runs_dir):
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel=browser_channel, headless=effective_headless)
+            context = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+            page = context.new_page()
 
-        _login_if_needed(page, cms_cfg)
-        if update_slug_only:
-            page.goto(urljoin(cms_cfg["login_url"], "/admin/posts"), wait_until="networkidle", timeout=60000)
-        else:
-            _open_new_post(page, cms_cfg)
-            _select_chapter_mode(page)
+            _login_if_needed(page, cms_cfg)
+            if update_slug_only:
+                page.goto(urljoin(cms_cfg["login_url"], "/admin/posts"), wait_until="networkidle", timeout=60000)
+            else:
+                _open_new_post(page, cms_cfg)
+                _select_chapter_mode(page)
 
-            if img_path is not None:
-                _upload_featured_image(page, img_path)
+                if img_path is not None:
+                    _upload_featured_image(page, img_path)
 
-            page.get_by_label(_TITLE_SELECTOR).or_(page.locator("input[name='title']")).first.fill(title)
-            _analyze_chapters(page, full_story, keep_chapter_name=bool(cms_cfg.get("keep_chapter_name", True)))
+                page.get_by_label(_TITLE_SELECTOR).or_(page.locator("input[name='title']")).first.fill(title)
+                _analyze_chapters(page, full_story, keep_chapter_name=bool(cms_cfg.get("keep_chapter_name", True)))
 
-            if img_path is not None:
-                apply_btn = page.get_by_role("button", name="Apply image to all").first
-                if apply_btn.count() > 0:
-                    apply_btn.click()
-                    page.wait_for_timeout(1000)
+                if img_path is not None:
+                    apply_btn = page.get_by_role("button", name="Apply image to all").first
+                    if apply_btn.count() > 0:
+                        apply_btn.click()
+                        page.wait_for_timeout(1000)
 
-            page.get_by_role("button", name="Save").first.click()
-            page.wait_for_url(re.compile(r"/admin/posts(?:\?|$)"), timeout=60000)
-            page.wait_for_load_state("networkidle", timeout=30000)
+                page.get_by_role("button", name="Save").first.click()
+                page.wait_for_url(re.compile(r"/admin/posts(?:\?|$)"), timeout=60000)
+                page.wait_for_load_state("networkidle", timeout=30000)
 
-        if slug_prefix:
-            _prefix_chapter1_slug(page, slug_prefix, title=title, ch1_heading=ch1_heading)
+            if slug_prefix:
+                _prefix_chapter1_slug(page, slug_prefix, title=title, ch1_heading=ch1_heading)
 
-        short_link = _extract_chapter1_link(page, title=title, ch1_heading=ch1_heading)
-        browser.close()
+            short_link = _extract_chapter1_link(page, title=title, ch1_heading=ch1_heading)
+            browser.close()
 
     return pm.record_story_link(cfg, runs_dir, story_id, short_link)
 
@@ -382,7 +417,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--story-id", required=True)
     p.add_argument("--image", default="frame_01.png")
     p.add_argument("--browser", choices=["msedge", "chrome"], default="msedge")
-    p.add_argument("--headless", action="store_true")
+    p.add_argument("--headless", action="store_true", default=None)
+    p.add_argument("--headed", action="store_true", help="Force visible browser window")
     p.add_argument("--skip-image", action="store_true")
     p.add_argument("--update-slug-only", action="store_true", help="Only prefix existing Chapter 1 slug on CMS and refresh link")
     return p
@@ -390,11 +426,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    headless_arg = False if getattr(args, "headed", False) else args.headless
     res = publish_story(
         args.story_id,
         args.image,
         args.browser,
-        args.headless,
+        headless_arg,
         skip_image=args.skip_image,
         update_slug_only=args.update_slug_only,
     )

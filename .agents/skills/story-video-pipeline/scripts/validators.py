@@ -91,9 +91,53 @@ FORBIDDEN_20S_EARLY_FEAR_WORDS = (
 
 _MOJIBAKE_UTF8_RE = re.compile(r"(?:[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3})")
 
+_CP1252_EXTRA_BYTES = {
+    "\u20ac": 0x80, "\u201a": 0x82, "\u0192": 0x83, "\u201e": 0x84, "\u2026": 0x85,
+    "\u2020": 0x86, "\u2021": 0x87, "\u02c6": 0x88, "\u2030": 0x89, "\u0160": 0x8A,
+    "\u2039": 0x8B, "\u0152": 0x8C, "\u017d": 0x8E, "\u2018": 0x91, "\u2019": 0x92,
+    "\u201c": 0x93, "\u201d": 0x94, "\u2022": 0x95, "\u2013": 0x96, "\u2014": 0x97,
+    "\u02dc": 0x98, "\u2122": 0x99, "\u0161": 0x9A, "\u203a": 0x9B, "\u0153": 0x9C,
+    "\u017e": 0x9E, "\u0178": 0x9F,
+}
+
+
+def _repair_cp1252_mojibake_once(text: str) -> str:
+    def _to_byte(ch: str) -> int | None:
+        o = ord(ch)
+        if 0x80 <= o <= 0xFF:
+            return o
+        return _CP1252_EXTRA_BYTES.get(ch)
+
+    res: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        b = _to_byte(text[i])
+        if b is not None and 0xC2 <= b <= 0xF4:
+            expected_len = 2 if b < 0xE0 else (3 if b < 0xF0 else 4)
+            if i + expected_len <= n:
+                seq = bytearray([b])
+                ok = True
+                for j in range(1, expected_len):
+                    bj = _to_byte(text[i + j])
+                    if bj is None or not (0x80 <= bj <= 0xBF):
+                        ok = False
+                        break
+                    seq.append(bj)
+                if ok:
+                    try:
+                        res.append(seq.decode("utf-8"))
+                        i += expected_len
+                        continue
+                    except UnicodeDecodeError:
+                        pass
+        res.append(text[i])
+        i += 1
+    return "".join(res)
+
 
 def repair_mojibake(text: str) -> str:
-    """Repair UTF-8 byte sequences that were mis-decoded as Latin-1 (e.g. 'â€”' -> '—', 'â†’' -> '→')."""
+    """Repair UTF-8 byte sequences mis-decoded as Latin-1 or Windows-1252 (handles double-encoding too)."""
     if not text:
         return text
 
@@ -104,7 +148,14 @@ def repair_mojibake(text: str) -> str:
         except (UnicodeEncodeError, UnicodeDecodeError):
             return chunk
 
-    return _MOJIBAKE_UTF8_RE.sub(_decode_match, text)
+    out = text
+    for _ in range(2):
+        prev = out
+        out = _MOJIBAKE_UTF8_RE.sub(_decode_match, out)
+        out = _repair_cp1252_mojibake_once(out)
+        if out == prev:
+            break
+    return out
 
 
 def load_config() -> dict[str, Any]:
@@ -177,6 +228,8 @@ PHONE_AUDIO_MARKERS = (
     "incoming call",
     "voicemail",
     "voice note",
+    "remote voice",
+    "audible remotely",
     "phone call",
     "phone rings",
     "phone chimes",
@@ -205,24 +258,128 @@ def extract_spoken_dialogue(text: str) -> str:
     return " ".join(quotes)
 
 
+def extract_spoken_lines(text: str) -> list[str]:
+    """Extract normalized quoted dialogue lines in order."""
+    normalized = text.replace("“", '"').replace("”", '"')
+    out: list[str] = []
+    for q in re.findall(r'"([^"]+)"', normalized):
+        cleaned = re.sub(r"\s+", " ", q.strip()).lower()
+        cleaned = re.sub(r"[^\w\s']", "", cleaned).strip()
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
 def extract_final_spoken_line(text: str) -> str:
     """Extract and normalize the final quoted dialogue line (cliffhanger) of a script."""
+    lines = extract_spoken_lines(text)
+    return lines[-1] if lines else ""
+
+
+def check_beat4_pronoun_and_gender_balance(text: str) -> list[str]:
+    """Catch Beat-4 pronoun-listener contradictions (e.g., asking a male listener 'who he was') and single-gender 3-shot imbalance."""
+    issues: list[str] = []
+    perf_m = re.search(r"15-SECOND PERFORMANCE AND DIALOGUE\s*:\s*(.*)$", text, re.I | re.S)
+    perf = perf_m.group(1) if perf_m else text
+    # Extract speaker -> listener pairs + their voice gender & quote
+    beat_blocks = re.findall(
+        r"(?m)^\s*([A-Za-z][A-Za-z\s]{0,20}?)\s*(?:→|->)\s*([A-Za-z][A-Za-z\s]{0,20}?)\s*:\s*\n([^\n]*)\n\s*\"([^\"]+)\"",
+        perf,
+    )
+    if not beat_blocks:
+        return issues
+
+    male_re = re.compile(r"\b(?:husband|mark|daniel|ethan|nathan|david|michael|colin|jace|marcus|ryan|evan|caleb|dylan|victor|grant|trevor|jake|brian|brent|man|groom)\b", re.I)
+    female_re = re.compile(r"\b(?:wife|emily|claire|elena|lauren|rachel|paige|morgan|melissa|sara|sarah|maya|nora|natalie|layla|jessica|sophie|woman|bride)\b", re.I)
+
+    last_spk, last_lst, last_dir, last_quote = beat_blocks[-1]
+    q_low = last_quote.lower()
+    lst_clean = last_lst.strip()
+    if male_re.search(lst_clean) and re.search(r"\b(?:tell me who he|who he (?:was|is)|know who he)\b", q_low):
+        issues.append(
+            f"Beat 4 pronoun-listener contradiction: '{last_spk.strip()} → {lst_clean}' asks '{last_quote}' (uses 'he' directly to male listener '{lst_clean}'); direct Beat 4 to the female listener instead."
+        )
+    if female_re.search(lst_clean) and re.search(r"\b(?:tell me who she|who she (?:was|is)|know who she)\b", q_low):
+        issues.append(
+            f"Beat 4 pronoun-listener contradiction: '{last_spk.strip()} → {lst_clean}' asks '{last_quote}' (uses 'she' directly to female listener '{lst_clean}'); direct Beat 4 to the male listener instead."
+        )
+
+    # If both male & female characters appear in SCENE ANCHOR and 3+ beats exist, avoid 100% single-gender dialogue
+    anchor_m = re.search(r"SCENE ANCHOR\s*:\s*(.*?)(?:15-SECOND PERFORMANCE|$)", text, re.I | re.S)
+    anchor_txt = anchor_m.group(1) if anchor_m else ""
+    if len(beat_blocks) >= 3 and male_re.search(anchor_txt) and female_re.search(anchor_txt):
+        genders = set()
+        for _s, _l, d_line, _q in beat_blocks:
+            gm = re.search(r"\b(MALE|FEMALE)\b", d_line, re.I)
+            if gm:
+                genders.add(gm.group(1).upper())
+        # Only flag if 3+ distinct characters in anchor AND 100% MALE across all beats (causes 2-men voice pitch confusion like test_v3_384)
+        uniq_names = {b[0].strip().lower() for b in beat_blocks} | {b[1].strip().lower() for b in beat_blocks}
+        if len(uniq_names) >= 3 and genders == {"MALE"}:
+            issues.append(
+                "3-character scene with a female lead present has 100% MALE dialogue across all beats (causes 2-men voice confusion on Muse Video 2); include at least 1 FEMALE spoken beat."
+            )
+    return issues
+
+
+def check_vocative_listener_opener(text: str) -> list[str]:
+    """Reject spoken lines starting with the listener's own name + punctuation (causes 1-word voice theft in Muse Video 2)."""
+    text = repair_mojibake(text)
     normalized = text.replace("“", '"').replace("”", '"')
-    quotes = re.findall(r'"([^"]+)"', normalized)
-    if not quotes:
-        return ""
-    last = re.sub(r"\s+", " ", quotes[-1].strip()).lower()
-    return re.sub(r"[^\w\s']", "", last).strip()
+    m_perf = re.search(
+        r"15-SECOND PERFORMANCE AND DIALOGUE:\s*(.*)$",
+        normalized,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    perf_block = m_perf.group(1) if m_perf else normalized
+    arrow_iter = list(
+        re.finditer(
+            r"(?m)^\s*([A-Za-z0-9_ .,'’&/\-]+?)\s*(?:→|->)\s*([A-Za-z0-9_ .,'’&/\-]+?)\s*:\s*$",
+            perf_block,
+        )
+    )
+    issues: list[str] = []
+    generic_roles = {"wife", "husband", "mom", "dad", "mother", "father", "son", "daughter", "sister", "brother", "boss", "friend"}
+    for idx, match in enumerate(arrow_iter):
+        speaker = re.sub(r"\s*\([^)]*\)\s*", "", match.group(1)).strip()
+        listener = re.sub(r"\s*\([^)]*\)\s*", "", match.group(2)).strip()
+        # Extract candidate proper first-name token(s) of the listener (ignore generic possessives/roles)
+        l_tokens = [
+            tok for tok in re.findall(r"[A-Za-z]+", listener)
+            if len(tok) >= 3 and tok.lower() not in generic_roles and tok.lower() not in {"the", "her", "his", "mr", "mrs", "ms", "dr"}
+        ]
+        if not l_tokens:
+            continue
+        next_start = arrow_iter[idx + 1].start() if idx + 1 < len(arrow_iter) else len(perf_block)
+        beat_tail = perf_block[match.end() : next_start]
+        m_quote = re.search(r'"([^"]+)"', beat_tail)
+        if not m_quote:
+            continue
+        spoken = m_quote.group(1).strip()
+        for tok in l_tokens:
+            if re.match(rf"^{re.escape(tok)}\s*(?:,|\.\.\.|…|\.|—|–|-|!|\?)", spoken, flags=re.IGNORECASE):
+                issues.append(
+                    f"Vocative-name opener error: {speaker} → {listener} starts dialogue with listener's name '{tok}' "
+                    f"in \"{spoken}\" (causes 1-word voice theft in Muse Video 2). Remove the leading name or move it mid-sentence."
+                )
+                break
+    return issues
 
 
 def check_frame0_speaker_presence(text: str) -> list[str]:
-    """Ensure every non-phone speaker in 00-15s is physically present in Frame 0 CHARACTER POSITIONS AND EYELINES."""
+    """Ensure every non-phone speaker in 00-15s is physically present in Frame 0 (SCENE ANCHOR or CHARACTER POSITIONS AND EYELINES)."""
     text = repair_mojibake(text)
     m_pos = re.search(
         r"CHARACTER POSITIONS AND EYELINES:\s*(.*?)(?:\n\s*FIRST SPEAKER:|\Z)",
         text,
         flags=re.IGNORECASE | re.DOTALL,
     )
+    if not m_pos:
+        m_pos = re.search(
+            r"SCENE ANCHOR:\s*(.*?)(?:\n\s*15-SECOND PERFORMANCE|\Z)",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
     m_perf = re.search(
         r"15-SECOND PERFORMANCE AND DIALOGUE:\s*(.*)$",
         text,
@@ -266,7 +423,7 @@ def check_frame0_speaker_presence(text: str) -> list[str]:
         m_quote = re.search(r'["“]', after_segment)
         after_ctx = after_segment[: m_quote.start()] if m_quote else after_segment[:220]
 
-        non_quoted_ctx = (before_ctx + "\n" + after_ctx).lower()
+        non_quoted_ctx = (before_ctx + "\n" + raw_speaker + "\n" + after_ctx).lower()
         if any(marker in non_quoted_ctx for marker in PHONE_AUDIO_MARKERS):
             continue
 
@@ -295,10 +452,191 @@ def check_frame0_speaker_presence(text: str) -> list[str]:
     return issues
 
 
+_LISTENER_ROLE_TOKENS = (
+    "wife",
+    "husband",
+    "mother",
+    "mom",
+    "father",
+    "dad",
+    "daughter",
+    "son",
+    "sister",
+    "brother",
+)
+
+_QUOTE_ATTRIBUTION_RE = re.compile(
+    r"\b(?:text|texts|texted|message|messaged|sms|letter|note|email|voicemail|recording|paper|card|says|said|wrote|writes|written|sent|read|reads|from)\b",
+    re.IGNORECASE,
+)
+
+_READS_ALOUD_RE = re.compile(
+    r"\bread(?:s|ing)?\s+(?:[\w'’-]+\s+){0,4}aloud\b",
+    re.IGNORECASE,
+)
+
+
+def check_dialogue_pov_sanity(text: str) -> list[str]:
+    """Detect audio-only POV/attribution clashes such as 'Nathan → Wife:' saying unattributed 'your wife'."""
+    text = repair_mojibake(text)
+    normalized = text.replace("“", '"').replace("”", '"')
+    m_perf = re.search(
+        r"15-SECOND PERFORMANCE AND DIALOGUE:\s*(.*)$",
+        normalized,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    perf_block = m_perf.group(1) if m_perf else normalized
+
+    arrow_iter = list(
+        re.finditer(
+            r"(?m)^\s*([A-Za-z0-9_ .,'’&/\-]+?)\s*(?:→|->)\s*([A-Za-z0-9_ .,'’&/\-]+?)\s*:\s*$",
+            perf_block,
+        )
+    )
+    issues: list[str] = []
+
+    for idx, match in enumerate(arrow_iter):
+        speaker = re.sub(r"\s*\([^)]*\)\s*", "", match.group(1)).strip()
+        listener = re.sub(r"\s*\([^)]*\)\s*", "", match.group(2)).strip()
+        listener_low = listener.lower()
+
+        prev_segment = perf_block[: match.start()]
+        last_quote = prev_segment.rfind('"')
+        last_beat = max(
+            (m.start() for m in re.finditer(r"(?m)^\s*\d{2}\.\d{2}[–-]\d{2}\.\d{2}s\b", prev_segment)),
+            default=-1,
+        )
+        before_ctx = perf_block[max(last_quote + 1, last_beat, 0) : match.start()]
+
+        next_start = arrow_iter[idx + 1].start() if idx + 1 < len(arrow_iter) else len(perf_block)
+        beat_tail = perf_block[match.end() : next_start]
+        m_quote = re.search(r'"([^"]+)"', beat_tail)
+        if not m_quote:
+            continue
+
+        cue_note = beat_tail[: m_quote.start()]
+        spoken = m_quote.group(1).strip()
+        spoken_low = spoken.lower()
+        has_attribution = bool(_QUOTE_ATTRIBUTION_RE.search(spoken_low)) or bool(
+            re.search(r"['‘][^'’]{4,}['’]", spoken)
+        )
+
+        # 1) Unattributed third-party role reference matching the intended listener (e.g., Speaker → Wife: "your wife")
+        matched_role = None
+        for role in _LISTENER_ROLE_TOKENS:
+            if re.search(rf"\b{re.escape(role)}\b", listener_low) and re.search(rf"\byour\s+{re.escape(role)}\b", spoken_low):
+                matched_role = role
+                break
+
+        if matched_role and not has_attribution:
+            issues.append(
+                f"POV/attribution error: {speaker} → {listener} speaks unattributed 'your {matched_role}' in \"{spoken}\". "
+                "Convert to second person ('you') or add spoken lead-in attribution inside quotes."
+            )
+            continue
+
+        # 2) Stage direction explicitly states reading verbatim aloud, yet spoken text has no attribution framing
+        if _READS_ALOUD_RE.search(before_ctx + "\n" + cue_note) and not has_attribution:
+            issues.append(
+                f"Quote-attribution error: {speaker} → {listener} direction says 'reads aloud', "
+                f"but spoken line \"{spoken}\" has no lead-in attribution inside quotes."
+            )
+
+    return issues
+
+
 def strip_spoken_dialogue(text: str) -> str:
     """Remove quoted spoken lines so appearance rules only check stage/camera directions."""
     normalized = text.replace("“", '"').replace("”", '"')
     return re.sub(r'"[^"]*"', " ", normalized)
+
+
+_COVERT_SCENE_RE = re.compile(
+    r"\b(?:telephoto\s+voyeur|back-of-head|eavesdrop\w*|silently\s+watching|"
+    r"watching\s+from|watches?\s+from|hidden\s+observer|hiding\s+behind|unaware)\b",
+    re.IGNORECASE,
+)
+
+_COVERT_GAZE_LEAK_RE = re.compile(
+    r"\b(?:glances?|looks?|looking|flicks?|checks?|checking|peers?|peering|darts?|shifts?\s+(?:her|his|their)?\s*(?:eyes?|gaze))\b"
+    r"[^.\n;]{0,35}\b(?:(?:toward|towards|at|to|into|over\s+at)\s+)?(?:the\s+)?"
+    r"(?:hallway|doorway|staircase|stairs|landing|silhouette|foreground|observer|camera)\b",
+    re.IGNORECASE,
+)
+
+_NEGATED_GAZE_PREFIX_RE = re.compile(
+    r"\b(?:never|not|without|avoid\w*|refus\w*|don't|doesn't|does\s+not|do\s+not)\s*$",
+    re.IGNORECASE,
+)
+
+
+def check_covert_gaze_leak(text: str) -> list[str]:
+    """PA-B validator: reject covert/eavesdrop stage directions that tell unaware speakers to glance toward the observer/hallway/staircase."""
+    if not _COVERT_SCENE_RE.search(text):
+        return []
+    m_perf = re.search(r"15-SECOND PERFORMANCE AND DIALOGUE:\s*(.*)$", text, flags=re.IGNORECASE | re.DOTALL)
+    perf_block = strip_spoken_dialogue(m_perf.group(1) if m_perf else text)
+    issues: list[str] = []
+    for m in _COVERT_GAZE_LEAK_RE.finditer(perf_block):
+        prefix = perf_block[max(0, m.start() - 32) : m.start()]
+        if _NEGATED_GAZE_PREFIX_RE.search(prefix):
+            continue
+        snippet = m.group(0).strip()
+        issues.append(
+            f"Covert gaze-leak error (PA-B): stage direction \"{snippet}\" directs an unaware speaker's gaze toward "
+            "the foreground/hallway/staircase/observer. Redirect the eye-shift downward (wineglass/countertop/drawer) or keep eyes locked on their conversation partner."
+        )
+    return issues
+
+
+def validate_image_prompts_file(scripts_dir: Path, targets: list[str]) -> list[dict[str, Any]]:
+    """Validate dedicated Frame-0 IMAGE_PROMPTS_JSON generated by ChatGPT API for SV3."""
+    ip_path = scripts_dir / "image_prompts.json"
+    if not ip_path.exists():
+        return []
+    try:
+        raw = json.loads(ip_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [{"index": "ALL", "issues": [f"Invalid JSON in image_prompts.json: {exc}"]}]
+    if isinstance(raw, dict) and isinstance(raw.get("image_prompts"), dict):
+        raw = raw["image_prompts"]
+    if not isinstance(raw, dict):
+        return [{"index": "ALL", "issues": ["image_prompts.json must be a JSON object mapping '01'..'10' to prompt strings."]}]
+
+    normalized: dict[str, str] = {}
+    for k, v in raw.items():
+        mk = re.search(r"(\d{1,2})", str(k))
+        if mk and isinstance(v, str):
+            normalized[f"{int(mk.group(1)):02d}"] = v.strip()
+
+    jargon_re = re.compile(r"\b(?:FIRST SPEAKER|FIRST LISTENER|FIRST DIALOGUE TARGET|15-SECOND PERFORMANCE|upcoming speaker|intended listener)\b|→", re.IGNORECASE)
+    cam_gaze_re = re.compile(r"\b(?:looking|looks|staring|stares|gazing|gazes)\s+(?:directly\s+)?(?:into|at)\s+the\s+camera(?:\s+lens)?\b", re.IGNORECASE)
+    cam_neg_re = re.compile(r"\b(?:never|not|neither|no\s+one|nobody|none|without|avoid\w*|don't|doesn't|do\s+not|does\s+not)\b", re.IGNORECASE)
+    adult_minor_re = re.compile(r"\(age\s+(?:1[89]|[2-9]\d)[^)]*\)\s*[—–-]\s*CHILD/MINOR", re.IGNORECASE)
+
+    bad: list[dict[str, Any]] = []
+    for idx in targets:
+        p = normalized.get(idx, "")
+        iss: list[str] = []
+        if not p:
+            iss.append("Missing image prompt entry.")
+        elif len(p) < 120:
+            iss.append(f"Image prompt too short ({len(p)} chars; need >=120 chars of pure visual Frame-0 detail).")
+        else:
+            if jargon_re.search(p):
+                iss.append("Contains video-script jargon (FIRST SPEAKER / intended listener / 15-SECOND PERFORMANCE / →); keep IMAGE_PROMPT purely visual.")
+            for m_cg in cam_gaze_re.finditer(p):
+                prefix = p[max(0, m_cg.start() - 32) : m_cg.start()]
+                if not cam_neg_re.search(prefix):
+                    iss.append("Directs character to look at/into camera lens; enforce natural interpersonal eyeline only.")
+                    break
+            if adult_minor_re.search(p):
+                iss.append("Adult character (age >= 18) tagged as CHILD/MINOR.")
+            if _MOJIBAKE_UTF8_RE.search(p):
+                iss.append("UTF-8 mojibake characters detected in image prompt.")
+        if iss:
+            bad.append({"index": idx, "issues": iss})
+    return bad
 
 
 def cmd_validate_scripts(args: argparse.Namespace) -> int:
@@ -313,6 +651,8 @@ def cmd_validate_scripts(args: argparse.Namespace) -> int:
     results: list[dict[str, Any]] = []
     all_ok = True
     final_lines: dict[str, str] = {}
+    pre_cliff_sigs: dict[str, str] = {}
+    beat1_sigs: dict[str, str] = {}
 
     targets = [f"{int(x):02d}" for x in args.indices] if getattr(args, "indices", None) else [f"{i:02d}" for i in range(1, 11)]
     mode = str(getattr(args, "mode", None) or default_mode)
@@ -330,9 +670,13 @@ def cmd_validate_scripts(args: argparse.Namespace) -> int:
         non_spoken_lowered = strip_spoken_dialogue(text).lower()
         spoken_text = extract_spoken_dialogue(text)
         spoken_words = count_words(spoken_text)
-        final_line = extract_final_spoken_line(text)
+        spoken_lines = extract_spoken_lines(text)
+        final_line = spoken_lines[-1] if spoken_lines else ""
         if final_line:
             final_lines[idx_str] = final_line
+        if len(spoken_lines) >= 2:
+            pre_cliff_sigs[idx_str] = " | ".join(spoken_lines[:-1])
+            beat1_sigs[idx_str] = spoken_lines[0]
 
         issues: list[str] = []
         min_w = cfg.get(f"script_{mode}_spoken_min_words", cfg.get("script_spoken_min_words"))
@@ -357,6 +701,10 @@ def cmd_validate_scripts(args: argparse.Namespace) -> int:
             issues.append("UTF-8 mojibake characters detected (e.g. 'â€”' or 'â†’'); save script as clean UTF-8.")
 
         issues.extend(check_frame0_speaker_presence(text))
+        issues.extend(check_dialogue_pov_sanity(text))
+        issues.extend(check_covert_gaze_leak(text))
+        issues.extend(check_vocative_listener_opener(text))
+        issues.extend(check_beat4_pronoun_and_gender_balance(text))
 
         ok = len(issues) == 0
         if not ok:
@@ -374,9 +722,45 @@ def cmd_validate_scripts(args: argparse.Namespace) -> int:
             all_ok = False
             cliffhanger_mismatch = mismatched
 
+    dialogue_diversity_issues: list[str] = []
+    if len(targets) == 10 and len(pre_cliff_sigs) >= 8:
+        by_pre: dict[str, list[str]] = {}
+        for idx_k, sig in pre_cliff_sigs.items():
+            by_pre.setdefault(sig, []).append(idx_k)
+        dup_groups = [ids for ids in by_pre.values() if len(ids) >= 3]
+        if dup_groups:
+            all_ok = False
+            dialogue_diversity_issues.append(
+                f"Identical Beats 1-3 dialogue copy-pasted across scripts {dup_groups}. "
+                "ONLY Beat 4 cliffhanger should match; rewrite Beats 1-3 so each script has distinct dialogue wording."
+            )
+        elif len(by_pre) < 7:
+            all_ok = False
+            dialogue_diversity_issues.append(
+                f"Too little Beats 1-3 dialogue diversity ({len(by_pre)} unique sets across 10 scripts; require >=7 distinct Beats 1-3 sets)."
+            )
+
+        by_b1: dict[str, list[str]] = {}
+        for idx_k, b1 in beat1_sigs.items():
+            by_b1.setdefault(b1, []).append(idx_k)
+        b1_dups = [ids for ids in by_b1.values() if len(ids) >= 5]
+        if b1_dups:
+            all_ok = False
+            dialogue_diversity_issues.append(
+                f"Beat 1 opening line repeated identically across 5+ scripts {b1_dups}. Vary the opening hook phrasing across scripts."
+            )
+
+    img_prompt_issues = validate_image_prompts_file(scripts_dir, targets)
+    if img_prompt_issues:
+        all_ok = False
+
     out_payload: dict[str, Any] = {"ok": all_ok, "scripts": results}
     if cliffhanger_mismatch is not None:
         out_payload["cliffhanger_mismatch"] = cliffhanger_mismatch
+    if dialogue_diversity_issues:
+        out_payload["dialogue_diversity_issues"] = dialogue_diversity_issues
+    if img_prompt_issues:
+        out_payload["image_prompts_issues"] = img_prompt_issues
     print(json.dumps(out_payload, ensure_ascii=False, indent=2))
     return 0 if all_ok else 1
 

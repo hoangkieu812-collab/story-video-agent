@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -70,13 +71,30 @@ def get_documents_dir() -> Path:
 
 
 def get_video_ai_base_dir(cfg: dict[str, Any]) -> Path:
-    """Return <Documents>\\VIDEO AI base directory."""
+    """Return export VIDEO AI base directory with per-machine override and missing-drive fallback."""
     export_cfg = cfg.get("export", {})
-    raw_base = export_cfg.get("base_dir")
-    if raw_base:
-        base = Path(raw_base)
-    else:
-        base = get_documents_dir() / str(export_cfg.get("base_dir_name", "VIDEO AI"))
+    default_name = str(export_cfg.get("base_dir_name", "VIDEO AI"))
+
+    # 1. Per-machine override via env var or gitignored config.local.json
+    raw_base = os.environ.get("STORY_VIDEO_EXPORT_DIR", "").strip()
+    if not raw_base:
+        local_cfg_path = SKILL_DIR / "config.local.json"
+        if local_cfg_path.exists():
+            try:
+                local_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
+                raw_base = str(local_cfg.get("export_base_dir") or "").strip()
+            except Exception:
+                raw_base = ""
+
+    # 2. Shared config.json base_dir (fall back to Documents\VIDEO AI if drive does not exist on this machine)
+    if not raw_base:
+        cfg_base = str(export_cfg.get("base_dir") or "").strip()
+        if cfg_base:
+            candidate = Path(cfg_base)
+            if not candidate.anchor or Path(candidate.anchor).exists():
+                raw_base = cfg_base
+
+    base = Path(raw_base) if raw_base else (get_documents_dir() / default_name)
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -106,8 +124,9 @@ def create_story_export_dir(
     cfg: dict[str, Any],
     dt: datetime | None = None,
     story_id: str | None = None,
+    hook_number: str | int | None = None,
 ) -> Path:
-    """Create a unique per-story folder named [<N>.]DD+MM+HH+mm inside Documents\\VIDEO AI with imagine and DATA."""
+    """Create a unique per-story folder named [<N>.]DDMMHHmm[-<hook_stt>] inside VIDEO AI with imagine and DATA."""
     base = get_video_ai_base_dir(cfg)
     export_cfg = cfg.get("export", {})
     data_subdir = str(export_cfg.get("data_subdir", "DATA"))
@@ -119,14 +138,16 @@ def create_story_export_dir(
     if story_id and export_cfg.get("prefix_folder_with_story_number", True):
         prefix = get_story_number_prefix(story_id, cfg)
 
-    stamp = (dt or datetime.now()).strftime("%d+%m+%H+%M")
-    candidate_name = f"{prefix}{stamp}"
+    stamp = (dt or datetime.now()).strftime("%d%m%H%M")
+    hook_str = re.sub(r"[^A-Za-z0-9]+", "", str(hook_number or "").strip())
+    base_name = f"{prefix}{stamp}-{hook_str}" if hook_str else f"{prefix}{stamp}"
+    candidate_name = base_name
     counter = 2
     while any(
         (base / f"{candidate_name}{sfx}").exists()
         for sfx in ("", part1_suffix, part2_suffix, f"{part1_suffix}{part2_suffix}")
     ):
-        candidate_name = f"{prefix}{stamp}_{counter}"
+        candidate_name = f"{base_name}_{counter}"
         counter += 1
 
     export_dir = base / candidate_name
@@ -284,48 +305,72 @@ def sync_images_to_export(cfg: dict[str, Any], story_dir: Path, export_dir: Path
             shutil.copy2(src_img, imagine_dir / f"{image_prefix}{i:02d}.png")
 
 
+_MANIFEST_THREAD_LOCK = threading.RLock()
+
+
+def atomic_replace(tmp_path: Path, target_path: Path, retries: int = 25) -> None:
+    """Replace target_path with tmp_path atomically, retrying transient Windows Access Denied / sharing errors."""
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            tmp_path.replace(target_path)
+            return
+        except (PermissionError, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 >= retries:
+                break
+            time.sleep(min(0.25, 0.04 * (attempt + 1)) + random.uniform(0.0, 0.03))
+    try:
+        tmp_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if last_exc is not None:
+        raise last_exc
+
+
 @contextlib.contextmanager
 def manifest_lock(runs_dir: Path, timeout_sec: float = 60.0) -> Iterator[None]:
-    """Acquire an inter-process exclusive lock on manifest.lock inside runs_dir."""
+    """Acquire an inter-thread + inter-process exclusive lock on manifest.lock inside runs_dir."""
     runs_dir.mkdir(parents=True, exist_ok=True)
     lock_path = runs_dir / "manifest.lock"
-    fh = lock_path.open("a+b")
-    acquired = False
-    deadline = time.monotonic() + timeout_sec
-    try:
-        while True:
-            try:
-                if sys.platform == "win32":
-                    import msvcrt
+    with _MANIFEST_THREAD_LOCK:
+        fh = lock_path.open("a+b")
+        acquired = False
+        deadline = time.monotonic() + timeout_sec
+        try:
+            while True:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
 
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
 
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting for manifest lock: {lock_path}")
-                time.sleep(0.05)
-        yield
-    finally:
-        if acquired:
-            try:
-                if sys.platform == "win32":
-                    import msvcrt
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for manifest lock: {lock_path}")
+                    time.sleep(0.05)
+            yield
+        finally:
+            if acquired:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
 
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
 
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        fh.close()
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            fh.close()
 
 
 def load_manifest(runs_dir: Path) -> dict[str, Any]:
@@ -386,7 +431,7 @@ def export_progress_reports(runs_dir: Path, manifest: dict[str, Any]) -> tuple[P
         )
 
     csv_path = runs_dir / "PROGRESS.csv"
-    csv_tmp = runs_dir / "PROGRESS.csv.tmp"
+    csv_tmp = runs_dir / f"PROGRESS.csv.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     with csv_tmp.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(
             f,
@@ -404,7 +449,7 @@ def export_progress_reports(runs_dir: Path, manifest: dict[str, Any]) -> tuple[P
         )
         writer.writeheader()
         writer.writerows(rows)
-    csv_tmp.replace(csv_path)
+    atomic_replace(csv_tmp, csv_path)
 
     md_lines = [
         "# Story Pipeline Progress",
@@ -420,9 +465,9 @@ def export_progress_reports(runs_dir: Path, manifest: dict[str, Any]) -> tuple[P
             f"`{r['content_status']}` | `{r['video_status']}` | {r['videos_done']} | `{r['export_dir']}` |"
         )
     md_path = runs_dir / "PROGRESS.md"
-    md_tmp = runs_dir / "PROGRESS.md.tmp"
+    md_tmp = runs_dir / f"PROGRESS.md.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     md_tmp.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-    md_tmp.replace(md_path)
+    atomic_replace(md_tmp, md_path)
     return md_path, csv_path
 
 
@@ -433,8 +478,11 @@ def save_manifest(runs_dir: Path, manifest: dict[str, Any]) -> None:
     tmp_path = runs_dir / f"manifest.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     with tmp_path.open("w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
-    tmp_path.replace(manifest_path)
-    export_progress_reports(runs_dir, manifest)
+    atomic_replace(tmp_path, manifest_path)
+    try:
+        export_progress_reports(runs_dir, manifest)
+    except OSError:
+        pass
 
 
 def is_valid_story_text(text: str) -> bool:
@@ -479,6 +527,7 @@ def init_story_dir(runs_dir: Path, entry: dict[str, Any], cfg: dict[str, Any] | 
             "row_index": entry.get("row_index"),
             "sheet_number": entry.get("sheet_number"),
             "used_time": entry.get("used_time"),
+            "hook_tags": entry.get("hook_tags") or ["STANDARD"],
             "spreadsheet_id": entry.get("spreadsheet_id"),
             "sheet_name": entry.get("sheet_name"),
             "export_dir": entry.get("export_dir"),
@@ -547,7 +596,7 @@ def gsheets_read_matrix(spreadsheet_id: str, sheet_name: str, gid: str | None = 
     gsheets_bin = shutil.which("gsheets")
     if gsheets_bin:
         proc = subprocess.run(
-            [gsheets_bin, "readonly", "read", spreadsheet_id, f"{sheet_name}!A1:E", "--json"],
+            [gsheets_bin, "readonly", "read", spreadsheet_id, f"{sheet_name}!A1:Z", "--json"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -612,8 +661,17 @@ def _start_from_sheet_locked(args: argparse.Namespace, cfg: dict[str, Any], runs
     manifest = load_manifest(runs_dir)
 
     if not args.force_new:
+        excluded = {
+            x.strip()
+            for x in str(getattr(args, "exclude_ids", "") or "").split(",")
+            if x.strip()
+        }
         existing_active = next(
-            (s for s in manifest["stories"] if s.get("content_status") == "in_progress"),
+            (
+                s
+                for s in manifest["stories"]
+                if s.get("content_status") == "in_progress" and s.get("story_id") not in excluded
+            ),
             None,
         )
         if existing_active:
@@ -657,23 +715,58 @@ def _start_from_sheet_locked(args: argparse.Namespace, cfg: dict[str, Any], runs
         return 1
 
     headers = [str(c).strip().lower() for c in matrix[0]]
+    headers_upper = [str(c).strip().upper() for c in matrix[0]]
     col_num = headers.index("number") if "number" in headers else 0
     col_hook = next((i for i, h in enumerate(headers) if h in {"hook", "nội dung", "noi dung", "content"}), 1)
     col_used = next((i for i, h in enumerate(headers) if "used" in h), 2)
+    col_eval = next((i for i, h in enumerate(headers) if "đánh giá" in h or "danh gia" in h or "status" in h), None)
+    col_skip = next((i for i, h in enumerate(headers_upper) if h in {"SKIP_HOOK", "KHÔNG DÙNG", "KHONG DUNG"}), None)
+    col_tags = next((i for i, h in enumerate(headers) if h in {"tags", "tag", "nhóm hook", "nhom hook"}), None)
+
+    known_tag_names = {
+        "STANDARD", "COVERT_PA2", "COVERT_PA1", "SHOULDER_TOUCH", "DOOR_REVEAL",
+        "BIG_SCREEN", "PHONE_PROOF", "PHONE_CALL", "CAR_SCENE", "CHILD_MINOR", "SENIOR", "INNER_VO",
+    }
+    per_tag_cols = [(i, h) for i, h in enumerate(headers_upper) if h in known_tag_names]
 
     candidates: list[dict[str, Any]] = []
     for row_idx, row in enumerate(matrix[1:], start=2):
         hook_text = str(row[col_hook]).strip() if col_hook < len(row) else ""
         if not is_valid_story_text(hook_text):
             continue
+        if col_eval is not None and col_eval < len(row):
+            ev_val = str(row[col_eval]).strip().upper()
+            if ev_val in {"TẠM DỪNG", "TAM DUNG", "CẦN SỬA", "CAN SUA", "SKIP", "SKIP_HOOK", "DISABLED"}:
+                continue
+        if col_skip is not None and col_skip < len(row):
+            if str(row[col_skip]).strip().upper() in {"X", "1", "TRUE", "YES", "✓", "✔"}:
+                continue
         used_val = parse_used_time(row[col_used] if col_used < len(row) else 0)
         sheet_number = str(row[col_num]).strip() if col_num < len(row) else str(row_idx - 1)
+        parsed_tags: list[str] = []
+        # 1) Read individual 1-column-per-tag marks (X / 1 / TRUE / YES) if present
+        for ci, tname in per_tag_cols:
+            if ci < len(row) and str(row[ci]).strip().upper() in {"X", "1", "TRUE", "YES", "✓", "✔"}:
+                if tname not in parsed_tags:
+                    parsed_tags.append(tname)
+        # 2) Fallback / union with summary TAGS column if per-tag columns weren't ticked
+        if not parsed_tags and col_tags is not None and col_tags < len(row):
+            raw_tags = str(row[col_tags]).strip()
+            for t in re.split(r"[;,|\s]+", raw_tags):
+                tu = t.strip().upper()
+                if tu and not tu.startswith("#") and tu not in parsed_tags:
+                    parsed_tags.append(tu)
+        if "SKIP_HOOK" in parsed_tags:
+            continue
+        if len(parsed_tags) > 1 and "STANDARD" in parsed_tags:
+            parsed_tags = [t for t in parsed_tags if t != "STANDARD"]
         candidates.append(
             {
                 "row_index": row_idx,
                 "sheet_number": sheet_number,
                 "hook": hook_text,
                 "used_time": used_val,
+                "hook_tags": parsed_tags or ["STANDARD"],
             }
         )
 
@@ -711,7 +804,11 @@ def _start_from_sheet_locked(args: argparse.Namespace, cfg: dict[str, Any], runs
 
     next_num = len(manifest["stories"]) + 1
     story_id = f"story_{next_num:03d}"
-    export_dir = create_story_export_dir(cfg, story_id=story_id)
+    export_dir = create_story_export_dir(
+        cfg,
+        story_id=story_id,
+        hook_number=chosen.get("sheet_number") or chosen.get("row_index"),
+    )
     data_subdir = str(cfg.get("export", {}).get("data_subdir", "DATA"))
     data_dir = export_dir / data_subdir
 
@@ -720,6 +817,7 @@ def _start_from_sheet_locked(args: argparse.Namespace, cfg: dict[str, Any], runs
         "row_index": chosen["row_index"],
         "sheet_number": chosen["sheet_number"],
         "used_time": new_used_time,
+        "hook_tags": chosen.get("hook_tags") or ["STANDARD"],
         "spreadsheet_id": spreadsheet_id,
         "sheet_name": sheet_name,
         "export_dir": str(export_dir),
@@ -1036,7 +1134,13 @@ def cmd_next(args: argparse.Namespace) -> int:
 
         data_subdir = str(cfg.get("export", {}).get("data_subdir", "DATA"))
         if not target.get("export_dir"):
-            target["export_dir"] = str(create_story_export_dir(cfg, story_id=target["story_id"]))
+            target["export_dir"] = str(
+                create_story_export_dir(
+                    cfg,
+                    story_id=target["story_id"],
+                    hook_number=target.get("sheet_number") or target.get("row_index"),
+                )
+            )
         target["data_dir"] = str(Path(target["export_dir"]) / data_subdir)
         if (target.get("content_status") or target.get("status")) == "pending":
             target["status"] = "in_progress"
@@ -1199,6 +1303,26 @@ def cmd_assemble_story(args: argparse.Namespace) -> int:
             return 1
 
         parts = [p.read_text(encoding="utf-8").strip() for p in chapter_files]
+        trunc_errors: list[str] = []
+        for idx_p, ch_path in enumerate(chapter_files):
+            ch_txt = parts[idx_p]
+            ch_words = len(ch_txt.split())
+            if ch_words < 1500:
+                trunc_errors.append(f"{ch_path.name} too short ({ch_words} words < 1500)")
+            lines = [ln.strip() for ln in ch_txt.splitlines() if ln.strip()]
+            is_last = idx_p == len(chapter_files) - 1
+            if is_last:
+                if not lines or not re.match(r"^THE END$", lines[-1], flags=re.IGNORECASE):
+                    trunc_errors.append(f"{ch_path.name} missing 'THE END'")
+                last_narr = lines[-2] if len(lines) >= 2 and re.match(r"^THE END$", lines[-1], flags=re.IGNORECASE) else (lines[-1] if lines else "")
+            else:
+                last_narr = lines[-1] if lines else ""
+            if not last_narr or not re.search(r"[.!?\"”’'…)]$", last_narr):
+                trunc_errors.append(f"{ch_path.name} truncated mid-sentence ({last_narr[-50:]!r})")
+        if trunc_errors:
+            print(json.dumps({"ok": False, "error": f"Incomplete/truncated chapters detected: {'; '.join(trunc_errors)}"}, ensure_ascii=False))
+            return 1
+
         body_only = "\n\n".join(parts)
         fallback_title = args.title
         if not fallback_title and (story_dir / "title.txt").exists():
@@ -1290,7 +1414,15 @@ def cmd_complete_part1(args: argparse.Namespace) -> int:
     link_filename = names["link"]
 
     raw_export = state.get("export_dir") or entry.get("export_dir")
-    export_dir = Path(raw_export) if raw_export else create_story_export_dir(cfg, story_id=args.story_id)
+    export_dir = (
+        Path(raw_export)
+        if raw_export
+        else create_story_export_dir(
+            cfg,
+            story_id=args.story_id,
+            hook_number=state.get("sheet_number") or entry.get("sheet_number") or state.get("row_index"),
+        )
+    )
     export_dir.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(hook_path, export_dir / hook_filename)
@@ -1703,6 +1835,138 @@ def cmd_publish_part1(args: argparse.Namespace) -> int:
     return 0
 
 
+def detect_story_sheet_risks(
+    story_dir: Path,
+    state: dict[str, Any],
+    val_sum: dict[str, Any],
+    audit_obj: dict[str, Any],
+) -> list[str]:
+    """Detect review-worthy visual/pacing/audit risks so batch runs can flag row with 'X' on Google Sheet."""
+    risks: list[str] = []
+
+    h_val = val_sum.get("hook_validation") or {}
+    if h_val and not h_val.get("ok"):
+        risks.append("hook_fail")
+
+    s_val = val_sum.get("scripts_validation") or {}
+    if s_val and not s_val.get("ok"):
+        risks.append("scripts_fail")
+
+    if "images_ok" in val_sum and not val_sum.get("images_ok"):
+        risks.append("images_fail")
+
+    verdict = str((audit_obj or {}).get("verdict") or "").upper()
+    if verdict == "FAIL":
+        risks.append("audit_check")
+
+    # 1) Senior character (55+) in blueprint + hook whose elderly age guard never fired in Frame-0 prompts
+    bp_path = story_dir / "blueprint.json"
+    hook_path = story_dir / "hook.txt"
+    ip_path = story_dir / "scripts" / "topai_image_prompts.json"
+    if bp_path.exists() and ip_path.exists():
+        try:
+            bp = json.loads(bp_path.read_text(encoding="utf-8"))
+            hook_low = hook_path.read_text(encoding="utf-8").lower() if hook_path.exists() else ""
+            ip_blob = ip_path.read_text(encoding="utf-8").lower()
+            scripts_blob = ""
+            for si in range(1, 11):
+                sp_p = story_dir / "scripts" / f"script_{si:02d}.txt"
+                if sp_p.exists():
+                    scripts_blob += "\n" + sp_p.read_text(encoding="utf-8", errors="replace").lower()
+            ctx_low = hook_low + "\n" + scripts_blob
+            senior_missing = False
+            for ch in bp.get("characters", []) or []:
+                if not isinstance(ch, dict):
+                    continue
+                age_raw = str(ch.get("age") or "").lower()
+                if any(t in age_raw for t in ("at death", "deceased", "passed away", "late ")):
+                    continue
+                age_m = re.search(r"\d+", age_raw)
+                age_num = int(age_m.group(0)) if age_m else None
+                role_low = str(ch.get("role") or "").lower()
+                if any(t in role_low for t in ("deceased", "late mother", "late father", "late grandfather", "late grandmother")):
+                    continue
+                # Exclude job-title "senior" (e.g., "senior events director"); require explicit elderly role or age >= 55.
+                is_sen = (age_num is not None and age_num >= 55) or any(
+                    t in role_low for t in ("grandma", "grandmother", "grandpa", "grandfather", "elderly", "senior citizen", "mother-in-law", "father-in-law")
+                )
+                if not is_sen:
+                    continue
+                first_tok = str(ch.get("name") or "").split()[0].lower() if ch.get("name") else ""
+                role_cues = [
+                    (["chief executive officer", "ceo"], ["ceo", "chief executive"]),
+                    (["boss", "employer", "director"], ["boss", "director"]),
+                    (["grandma", "grandmother", "nana"], ["grandma", "grandmother", "nana"]),
+                    (["grandpa", "grandfather"], ["grandpa", "grandfather"]),
+                    (["mother-in-law"], ["mother-in-law"]),
+                    (["father-in-law"], ["father-in-law"]),
+                    (["father", "dad"], ["father", "dad"]),
+                    (["mother", "mom"], ["mother", "mom"]),
+                ]
+                role_matched = any(
+                    any(rt in role_low for rt in r_toks) and any(re.search(rf"\b{re.escape(ht)}\b", ctx_low) for ht in h_toks)
+                    for r_toks, h_toks in role_cues
+                )
+                appears_in_scene = bool(first_tok and re.search(rf"\b{re.escape(first_tok)}\b", ctx_low)) or role_matched
+                if appears_in_scene and "elderly / senior characters" not in ip_blob:
+                    senior_missing = True
+                    break
+            if not senior_missing and re.search(r"\b(?:[5-9]\d-year-old|elderly|aging)\b", hook_low) and "elderly / senior characters" not in ip_blob:
+                senior_missing = True
+            if senior_missing:
+                risks.append("senior_age")
+        except Exception:
+            pass
+
+    # 2) Per-script video pacing & motion risks (movement/back-turning, spoken words >= 38, covert spy proximity)
+    # Note: Empirically calibrated over 1,288 MP4s (2026-12-27):
+    # - thoai 33-37w ~= baseline (4-10% tail cut) vs >=38w = 24.3% (3x risk).
+    # - do_tay_cuoi_clip had 4.2% static tail / 0% confirmed defect -> dropped from X flag.
+    # - spy_proximity hit 42/130 stories (32%) and caused real unnatural proximity (e.g. story 120, 127).
+    move_ids: list[str] = []
+    long_word_ids: list[str] = []
+    spy_ids: list[str] = []
+    scripts_dir = story_dir / "scripts"
+    move_re = re.compile(
+        r"\b(?:steps?\s+into|walks?\s+(?:into|across|toward|away|past|out)|turns?\s+(?:away|around|her\s+back|his\s+back)|crosses?\s+the\s+(?:room|kitchen|hall|floor))\b",
+        re.IGNORECASE,
+    )
+    spy_re = re.compile(
+        r"\b(?:balcony|distant\s+(?:balcony|house|window|figure)|watching\s+from|watches?\s+from|through\s+the\s+(?:crack|half-closed\s+door)|peeks?|self-directed|roadside\s+mailboxes)\b",
+        re.IGNORECASE,
+    )
+
+    for i in range(1, 11):
+        idx = f"{i:02d}"
+        sp = scripts_dir / f"script_{idx}.txt"
+        if not sp.exists():
+            continue
+        txt = sp.read_text(encoding="utf-8", errors="replace").replace("“", '"').replace("”", '"')
+        non_spoken = re.sub(r'"[^"]*"', " ", txt)
+        if move_re.search(non_spoken):
+            move_ids.append(idx)
+        quotes = re.findall(r'"([^"]+)"', txt)
+        spoken_words = sum(len(re.findall(r"\b[\w'’-]+\b", q)) for q in quotes)
+        if spoken_words >= 38:
+            long_word_ids.append(idx)
+        if spy_re.search(non_spoken):
+            spy_ids.append(idx)
+
+    if spy_ids:
+        risks.append(f"spy_proximity({'+'.join(spy_ids)})")
+    if move_ids:
+        risks.append(f"quay_lung_di_chuyen({'+'.join(move_ids)})")
+    if long_word_ids:
+        risks.append(f"thoai>=38tu({'+'.join(long_word_ids)})")
+
+    vmap = state.get("videos") or {}
+    if vmap and any(v == "failed" for v in vmap.values()):
+        bad_v = [f"{i:02d}" for i in range(1, 11) if vmap.get(f"{i:02d}") == "failed"]
+        risks.append(f"video_fail({'+'.join(bad_v)})")
+
+    return risks
+
+
 def write_story_check_report(
     cfg: dict[str, Any],
     runs_dir: Path,
@@ -1838,6 +2102,72 @@ def write_story_check_report(
                 lines.append(f"  * {err}")
     lines.append("")
 
+    risks = detect_story_sheet_risks(story_dir, state, val_sum, audit_obj)
+    lines.append("[7] RISK FLAGS FOR SHEET REVIEW")
+    if not risks:
+        lines.append("- Status: CLEAN (no X flag)")
+    else:
+        lines.append(f"- Flag: X | Risks: {'; '.join(risks)}")
+    lines.append("")
+
+    # Sync per-story QA log to dedicated TAB 'Truyện đã tạo' (Content AI cols F/G are now user hook review & notes — never overwrite them)
+    if manifest is None and story_dir.exists():
+        sp_id = state.get("spreadsheet_id") or cfg.get("sheet", {}).get("spreadsheet_id")
+        r_idx = state.get("row_index")
+        sig = "; ".join(risks)
+        state_dirty = False
+
+        # Auto-log/update row in dedicated TAB 'Truyện đã tạo' (row = story_num + 1)
+        log_tab = cfg.get("sheet", {}).get("stories_log_sheet_name")
+        m_num = re.search(r"(\d+)$", str(story_id))
+        if sp_id and r_idx and log_tab and m_num:
+            s_num = int(m_num.group(1))
+            log_row = s_num + 1
+            err_cat = "; ".join(sorted({rk.split("(")[0] for rk in risks})) if risks else ""
+            v_status = str(state.get("video_status") or "pending")
+            status_lbl = (
+                "CẢNH BÁO - CẦN KIỂM TRA" if risks
+                else ("OK (Đã xong 10/10 video)" if v_status == "done" else f"Đang chạy ({v_status})")
+            )
+            row_vals = [
+                str(s_num),
+                str(story_id),
+                str(title),
+                str(state.get("sheet_number") or ""),
+                str(r_idx),
+                str(export_dir) if export_dir else str(state.get("export_dir") or ""),
+                status_lbl,
+                err_cat,
+                sig,
+                "",
+            ]
+            log_sig = json.dumps(row_vals, ensure_ascii=False)
+            if state.get("stories_log_row_sig") != log_sig:
+                gsheets_bin = shutil.which("gsheets")
+                if gsheets_bin:
+                    tmp_ops = story_dir / "_stories_log_ops.json"
+                    try:
+                        tmp_ops.write_text(
+                            json.dumps(
+                                [{"op": "write", "range": f"'{log_tab}'!A{log_row}:J{log_row}", "data": [row_vals]}],
+                                ensure_ascii=False,
+                            ),
+                            encoding="utf-8",
+                        )
+                        proc = subprocess.run(
+                            [gsheets_bin, "mutate", "batch", sp_id, "-f", str(tmp_ops)],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                        )
+                        if proc.returncode == 0:
+                            state["stories_log_row_sig"] = log_sig
+                            state_dirty = True
+                    finally:
+                        tmp_ops.unlink(missing_ok=True)
+        if state_dirty and state_path.exists():
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
     content = "\n".join(lines)
     data_out = story_dir / check_filename
     if story_dir.exists():
@@ -1928,6 +2258,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--sheet-name", default=None)
     p_start.add_argument("--gid", default=None)
     p_start.add_argument("--force-new", action="store_true", help="Start a new story even if one Part-1 story is in_progress")
+    p_start.add_argument("--exclude-ids", default="", help="Comma-separated story_ids to skip when resuming in_progress stories")
     p_start.add_argument("--dry-run", action="store_true", help="Inspect random selection without mutating sheet or disk")
     p_start.add_argument("--compact", action="store_true", help="Print minimal single-line JSON to save agent tokens")
     p_start.set_defaults(func=cmd_start_from_sheet)

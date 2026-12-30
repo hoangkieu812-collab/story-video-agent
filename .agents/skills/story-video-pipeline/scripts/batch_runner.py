@@ -1,14 +1,33 @@
-"""Parallel batch orchestrator for story-video-pipeline (low agent-token batch mode)."""
+"""Decoupled 2-Pipeline Batch Orchestrator (Content Producer Pool + Hybrid Global Video Pool).
+
+Architecture:
+  1. Pipeline 1 (Content Producer Pool, --parallel N, buffer --buffer 100):
+     Claims rows from Google Sheet and runs `openai_content.py run-part1` (Hook -> 10 Scripts ->
+     10 Frame-0 Images + 8-Chapter Novel -> Audit -> CMS) WITHOUT blocking on video renders.
+     As soon as Part 1 finishes, pushes all 10 pending clips into the Global Video Pool.
+  2. Pipeline 2 (Hybrid Global Video Pool, --mgmuse-workers 12 + --topai-workers 8):
+     - 12 dedicated MGMUSE Priority Workers (170d/clip, 1500s timeout) stay 98-100% saturated.
+     - K dedicated TopAI SV59 Overflow/Fallback Workers (304d/clip; SV62 K1 emergency rescue only)
+       rescue MGMUSE failures immediately and drain overflow when main_q > mgmuse_workers
+       (tail-conservation guard keeps the last <=12 clips on MGMUSE 170d).
+     - Strict 2-tier fallback state machine:
+         Pass 0 (original): MGMUSE -> TopAI SV59
+         Pass 1 (PROMPT_ADJUST_NOTE): MGMUSE -> TopAI SV59 (or SV62 K1 if SV59 down)
+     - Finalizes each story (-part 1 -> -part 2, Sheet Part 2, check.txt) the moment 10/10 clips finish.
+"""
 
 from __future__ import annotations
 
 import argparse
+import collections
+import dataclasses
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +35,9 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import mgmuse_api  # noqa: E402
 import pipeline_manager as pm  # noqa: E402
+import topai_api  # noqa: E402
 
 QUOTA_ERROR_MARKERS = (
     "credit_balance_exhausted",
@@ -24,6 +45,11 @@ QUOTA_ERROR_MARKERS = (
     "quota/credits exhausted",
     "quota exceeded",
 )
+
+
+def _log(msg: str) -> None:
+    ts = datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", file=sys.stderr, flush=True)
 
 
 def _parse_last_json(stdout_text: str) -> dict[str, Any]:
@@ -46,11 +72,7 @@ def _parse_last_json(stdout_text: str) -> dict[str, Any]:
 
 def _is_quota_error(payload: dict[str, Any], stderr_text: str, stdout_text: str) -> bool:
     blob = " ".join(
-        [
-            json.dumps(payload, ensure_ascii=False),
-            stderr_text or "",
-            stdout_text or "",
-        ]
+        [json.dumps(payload, ensure_ascii=False), stderr_text or "", stdout_text or ""]
     ).lower()
     return any(marker in blob for marker in QUOTA_ERROR_MARKERS)
 
@@ -70,6 +92,8 @@ def _claim_next_story(
         ]
         if use_force_new:
             cmd.append("--force-new")
+        elif claimed_ids:
+            cmd.extend(["--exclude-ids", ",".join(sorted(claimed_ids))])
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
         return proc.returncode, _parse_last_json(proc.stdout), (proc.stderr.strip() or proc.stdout.strip())
 
@@ -77,16 +101,508 @@ def _claim_next_story(
         rc, payload, raw_err = _invoke(force_new)
         sid = str(payload.get("story_id") or "")
         if rc == 0 and sid and sid in claimed_ids and not force_new:
-            # Another parallel slot already claimed this active story; claim a fresh row instead.
             rc, payload, raw_err = _invoke(True)
             sid = str(payload.get("story_id") or "")
         if rc != 0 or not sid:
-            return {
-                "ok": False,
-                "error": payload.get("error") or raw_err or f"exit {rc}",
-            }
+            return {"ok": False, "error": payload.get("error") or raw_err or f"exit {rc}"}
         claimed_ids.add(sid)
     return {"ok": True, **payload}
+
+
+@dataclasses.dataclass
+class ClipTask:
+    story_id: str
+    idx: str
+    pass_idx: int = 0
+    tried_mgmuse: bool = False
+    tried_topai: bool = False
+    saw_mgmuse_policy: bool = False
+    saw_topai_policy: bool = False
+    mgmuse_frame0_blocked: bool = False
+    infra_retries: int = 0
+    errors: list[str] = dataclasses.field(default_factory=list)
+
+
+class GlobalVideoPool:
+    """Thread-safe Hybrid Global Video Pool (12 MGMUSE Priority Workers + K TopAI SV59 Workers)."""
+
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        runs_dir: Path,
+        *,
+        mode: str = "15s",
+        mgmuse_workers: int = 12,
+        topai_workers: int = 8,
+        buffer_sem: threading.Semaphore | None = None,
+        on_story_finalized: Any = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.runs_dir = runs_dir
+        self.mode = mode
+        self.mgmuse_enabled = mgmuse_api.is_mgmuse_enabled(cfg)
+        self.mgmuse_keys = mgmuse_api.load_mgmuse_api_keys() if self.mgmuse_enabled else []
+        try:
+            self.topai_keys = topai_api.load_api_keys()
+        except Exception:
+            self.topai_keys = []
+
+        self.mgmuse_workers = max(0, int(mgmuse_workers)) if self.mgmuse_keys else 0
+        self.topai_overflow_workers = max(0, int(topai_workers)) if self.topai_keys else 0
+        # Even in economy mode (topai_workers=0), keep 2 fallback-only threads to rescue MGMUSE failures
+        self.topai_fallback_only_workers = 2 if (self.topai_overflow_workers == 0 and self.topai_keys and self.mgmuse_workers > 0) else 0
+        if self.mgmuse_workers == 0 and self.topai_overflow_workers == 0 and self.topai_keys:
+            self.topai_overflow_workers = 8
+
+        self.buffer_sem = buffer_sem
+        self.on_story_finalized = on_story_finalized
+        self.stop_event = stop_event or threading.Event()
+
+        self.cv = threading.Condition()
+        self.mgmuse_retry_q: collections.deque[ClipTask] = collections.deque()
+        self.main_q: collections.deque[ClipTask] = collections.deque()
+        self.topai_q: collections.deque[ClipTask] = collections.deque()
+
+        self.in_flight = 0
+        self.mgmuse_active = 0
+        self.topai_active = 0
+        self.producer_done = False
+
+        self.story_locks: dict[str, threading.Lock] = {}
+        self.story_remaining: dict[str, int] = {}
+        self.story_done_clips: dict[str, int] = {}
+        self.story_failed_clips: dict[str, int] = {}
+        self.enqueued_stories: set[str] = set()
+        self.no_buffer_release_stories: set[str] = set()
+
+        self.mgmuse_upload_cache: dict[tuple[str, str, str], str] = {}
+        self.topai_upload_cache: dict[tuple[str, str], str] = {}
+        self.upload_cache_lock = threading.Lock()
+        self.topai_models_cache: list[dict[str, Any]] | None = None
+        self.topai_models_lock = threading.Lock()
+        self.topai_models_synced_at = 0.0
+
+        self.stats = {
+            "clips_enqueued": 0,
+            "clips_done": 0,
+            "clips_failed": 0,
+            "mgmuse_done": 0,
+            "topai_done": 0,
+            "stories_finalized": 0,
+        }
+        self._threads: list[threading.Thread] = []
+
+    def _get_topai_models(self) -> list[dict[str, Any]] | None:
+        if not self.topai_keys:
+            return None
+        with self.topai_models_lock:
+            now = time.monotonic()
+            if self.topai_models_cache is None or (now - self.topai_models_synced_at) > 300:
+                try:
+                    self.topai_models_cache = topai_api.sync_models(self.topai_keys[0])
+                    self.topai_models_synced_at = now
+                except Exception:
+                    pass
+            return self.topai_models_cache
+
+    def _is_mgmuse_in_cooldown(self) -> bool:
+        if not self.mgmuse_keys:
+            return True
+        return "mgmuse" in topai_api._load_shared_server_health(self.runs_dir)
+
+    def start(self) -> None:
+        for i in range(self.mgmuse_workers):
+            t = threading.Thread(target=self._mgmuse_worker_loop, args=(i + 1,), daemon=True, name=f"mgmuse-{i+1:02d}")
+            self._threads.append(t)
+            t.start()
+        for i in range(self.topai_overflow_workers):
+            t = threading.Thread(target=self._topai_worker_loop, args=(i + 1, True), daemon=True, name=f"topai-{i+1:02d}")
+            self._threads.append(t)
+            t.start()
+        for i in range(self.topai_fallback_only_workers):
+            t = threading.Thread(target=self._topai_worker_loop, args=(i + 1, False), daemon=True, name=f"topai-fb-{i+1:02d}")
+            self._threads.append(t)
+            t.start()
+        _log(
+            f"[VideoPool] Started: {self.mgmuse_workers} MGMUSE priority workers + "
+            f"{self.topai_overflow_workers} TopAI SV59 hybrid workers "
+            f"(+{self.topai_fallback_only_workers} fallback-only)"
+        )
+
+    def enqueue_story(self, story_id: str, *, release_buffer: bool = True) -> int:
+        """Scan story_id for pending clips 01..10 and push them into GlobalVideoPool."""
+        story_dir = pm.resolve_story_dir(self.cfg, self.runs_dir, story_id)
+        st_path = story_dir / "state.json"
+        if not st_path.exists():
+            if release_buffer and self.buffer_sem is not None:
+                self.buffer_sem.release()
+            return 0
+        st = json.loads(st_path.read_text(encoding="utf-8"))
+        export_dir = Path(st["export_dir"]) if st.get("export_dir") else story_dir.parent
+        vmap = st.get("videos", {}) if isinstance(st.get("videos"), dict) else {}
+        vfiles = st.get("video_files", {}) if isinstance(st.get("video_files"), dict) else {}
+
+        pending: list[str] = []
+        already_done = 0
+        for i in range(1, 11):
+            idx = f"{i:02d}"
+            fname = vfiles.get(idx)
+            if vmap.get(idx) == "done" and fname and (export_dir / fname).exists():
+                already_done += 1
+                continue
+            if (story_dir / "scripts" / f"script_{idx}.txt").exists() and (story_dir / "images" / f"frame_{idx}.png").exists():
+                pending.append(idx)
+
+        with self.cv:
+            if story_id in self.enqueued_stories:
+                return 0
+            self.enqueued_stories.add(story_id)
+            if not release_buffer:
+                self.no_buffer_release_stories.add(story_id)
+            self.story_locks.setdefault(story_id, threading.Lock())
+            self.story_done_clips[story_id] = already_done
+            self.story_failed_clips[story_id] = 0
+            self.story_remaining[story_id] = len(pending)
+            for idx in pending:
+                self.main_q.append(ClipTask(story_id=story_id, idx=idx))
+                self.stats["clips_enqueued"] += 1
+            self.cv.notify_all()
+
+        if not pending:
+            self._finalize_story(story_id)
+        else:
+            _log(
+                f"[VideoPool] Enqueued {story_id}: {len(pending)} clips "
+                f"(queue={len(self.main_q) + len(self.mgmuse_retry_q) + len(self.topai_q)})"
+            )
+        return len(pending)
+
+    def mark_producer_done(self) -> None:
+        with self.cv:
+            self.producer_done = True
+            self.cv.notify_all()
+
+    def wait_until_drained(self) -> None:
+        for t in self._threads:
+            t.join()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.cv:
+            return {
+                **self.stats,
+                "mgmuse_active": self.mgmuse_active,
+                "topai_active": self.topai_active,
+                "queue_main": len(self.main_q),
+                "queue_mgmuse_retry": len(self.mgmuse_retry_q),
+                "queue_topai_fallback": len(self.topai_q),
+                "in_flight": self.in_flight,
+            }
+
+    def _all_work_finished_locked(self) -> bool:
+        return (
+            self.producer_done
+            and self.in_flight == 0
+            and not self.mgmuse_retry_q
+            and not self.main_q
+            and not self.topai_q
+        )
+
+    def _mark_clip_terminal(self, task: ClipTask, *, succeeded: bool, provider: str, err_msg: str = "") -> None:
+        sid = task.story_id
+        if not succeeded:
+            # Record permanent clip failure in state.json
+            slock = self.story_locks.get(sid)
+            if slock is not None:
+                try:
+                    with slock:
+                        sdir = pm.resolve_story_dir(self.cfg, self.runs_dir, sid)
+                        sp = sdir / "state.json"
+                        st = json.loads(sp.read_text(encoding="utf-8"))
+                        st.setdefault("videos", {})[task.idx] = "failed"
+                        st.setdefault("errors", []).append({"at": pm.now_iso(), "video": task.idx, "message": err_msg[:300]})
+                        st["updated_at"] = pm.now_iso()
+                        topai_api._save_state_atomic(sp, st)
+                except Exception:
+                    pass
+
+        finalize_now = False
+        with self.cv:
+            if succeeded:
+                self.stats["clips_done"] += 1
+                self.story_done_clips[sid] = self.story_done_clips.get(sid, 0) + 1
+                if provider == "mgmuse":
+                    self.stats["mgmuse_done"] += 1
+                else:
+                    self.stats["topai_done"] += 1
+            else:
+                self.stats["clips_failed"] += 1
+                self.story_failed_clips[sid] = self.story_failed_clips.get(sid, 0) + 1
+            self.story_remaining[sid] = max(0, self.story_remaining.get(sid, 1) - 1)
+            if self.story_remaining[sid] == 0:
+                finalize_now = True
+
+        if finalize_now:
+            self._finalize_story(sid)
+
+    def _finalize_story(self, story_id: str) -> None:
+        try:
+            topai_api.finalize_story_if_complete(self.cfg, self.runs_dir, story_id)
+        except Exception as exc:
+            _log(f"[VideoPool] WARN finalize {story_id}: {exc}")
+        with self.cv:
+            self.stats["stories_finalized"] += 1
+            done_c = self.story_done_clips.get(story_id, 0)
+            fail_c = self.story_failed_clips.get(story_id, 0)
+            skip_buf = story_id in self.no_buffer_release_stories
+        if self.buffer_sem is not None and not skip_buf:
+            self.buffer_sem.release()
+        _log(f"[VideoPool] Story {story_id} finalized: {done_c}/10 done, {fail_c} failed")
+        if callable(self.on_story_finalized):
+            try:
+                self.on_story_finalized(story_id, done_c, fail_c)
+            except Exception:
+                pass
+
+    def _handle_result(self, task: ClipTask, provider: str, res: dict[str, Any]) -> None:
+        status = str(res.get("status") or "infra_error")
+        err = str(res.get("error") or "")
+        if status == "done":
+            self._mark_clip_terminal(task, succeeded=True, provider=provider)
+            return
+
+        if err:
+            task.errors.append(f"{provider}[p{task.pass_idx}]: {err[:160]}")
+
+        has_topai = bool(self.topai_keys)
+        has_mgmuse = bool(self.mgmuse_keys) and not self._is_mgmuse_in_cooldown()
+
+        # Exact 2-tier state machine with Frame-0 Fidelity Gate + strict policy-only PROMPT_ADJUST_NOTE:
+        #   - Pass 0 (original): MGMUSE -> TopAI SV59 (SV62 K1 emergency)
+        #   - MGMUSE frame0_drift (dropped image or modesty-repainted outfit): lock clip off MGMUSE and route
+        #     immediately to TopAI (First-Frame Lock) with ORIGINAL prompt (no PROMPT_ADJUST_NOTE).
+        #   - Pure infra_error (short_duration / stalled / busy / timeout): NEVER append PROMPT_ADJUST_NOTE;
+        #     retry at Pass 0 up to 2 extra infra rounds.
+        #   - Pass 1 (PROMPT_ADJUST_NOTE): ONLY when an actual content/policy rejection occurred and TopAI Pass 0
+        #     also rejected (or no other Pass-0 tier exists).
+        if provider == "mgmuse":
+            if status == "provider_cooldown":
+                with self.cv:
+                    if has_topai:
+                        self.topai_q.append(task)
+                    else:
+                        self.main_q.append(task)
+                    self.cv.notify_all()
+                return
+
+            task.tried_mgmuse = True
+            if status == "policy_error":
+                task.saw_mgmuse_policy = True
+            elif status == "frame0_drift":
+                task.mgmuse_frame0_blocked = True
+
+            if not task.tried_topai and has_topai:
+                with self.cv:
+                    self.topai_q.append(task)
+                    self.cv.notify_all()
+                return
+
+            if task.pass_idx == 0:
+                if task.saw_mgmuse_policy or task.saw_topai_policy:
+                    task.pass_idx = 1
+                    task.tried_mgmuse = False
+                    task.tried_topai = False
+                    with self.cv:
+                        if has_topai and task.mgmuse_frame0_blocked:
+                            self.topai_q.append(task)
+                        else:
+                            self.mgmuse_retry_q.append(task)
+                        self.cv.notify_all()
+                    return
+                if task.infra_retries < 2:
+                    task.infra_retries += 1
+                    task.tried_mgmuse = task.mgmuse_frame0_blocked
+                    task.tried_topai = False
+                    with self.cv:
+                        if has_topai and task.mgmuse_frame0_blocked:
+                            self.topai_q.append(task)
+                        else:
+                            self.main_q.append(task)
+                        self.cv.notify_all()
+                    return
+            self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
+            return
+
+        # provider == "topai"
+        if status == "provider_cooldown":
+            with self.cv:
+                if has_mgmuse and not task.tried_mgmuse and not task.mgmuse_frame0_blocked:
+                    (self.mgmuse_retry_q if task.pass_idx > 0 else self.main_q).append(task)
+                else:
+                    self.topai_q.append(task)
+                self.cv.notify_all()
+            return
+
+        task.tried_topai = True
+        if status == "policy_error":
+            task.saw_topai_policy = True
+
+        if task.pass_idx == 0:
+            # If clip ran on TopAI via overflow and hit infra_error (not policy), give MGMUSE Pass 0 a chance
+            # (unless MGMUSE already failed Frame-0 Gate on this clip).
+            if status == "infra_error" and not task.tried_mgmuse and not task.mgmuse_frame0_blocked and has_mgmuse:
+                with self.cv:
+                    self.main_q.append(task)
+                    self.cv.notify_all()
+                return
+
+            # ONLY escalate to Pass 1 (PROMPT_ADJUST_NOTE) when a real policy_error happened!
+            if task.saw_topai_policy:
+                task.pass_idx = 1
+                task.tried_mgmuse = task.mgmuse_frame0_blocked
+                task.tried_topai = False
+                with self.cv:
+                    if has_mgmuse and not task.mgmuse_frame0_blocked:
+                        self.mgmuse_retry_q.append(task)
+                    else:
+                        self.topai_q.append(task)
+                    self.cv.notify_all()
+                return
+
+            # Pure infra_error on both tiers (or TopAI infra after MGMUSE frame0_drift/policy):
+            # retry at Pass 0 WITHOUT appending PROMPT_ADJUST_NOTE!
+            if task.infra_retries < 2:
+                task.infra_retries += 1
+                task.tried_topai = False
+                if task.mgmuse_frame0_blocked or task.saw_mgmuse_policy:
+                    with self.cv:
+                        self.topai_q.append(task)
+                        self.cv.notify_all()
+                    return
+                task.tried_mgmuse = False
+                with self.cv:
+                    if has_mgmuse:
+                        self.main_q.append(task)
+                    else:
+                        self.topai_q.append(task)
+                    self.cv.notify_all()
+                return
+
+            self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
+            return
+
+        # pass_idx == 1 on TopAI failed
+        if not task.tried_mgmuse and not task.mgmuse_frame0_blocked and has_mgmuse:
+            with self.cv:
+                self.mgmuse_retry_q.append(task)
+                self.cv.notify_all()
+            return
+        self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
+
+    def _mgmuse_worker_loop(self, worker_id: int) -> None:
+        while True:
+            task: ClipTask | None = None
+            with self.cv:
+                while True:
+                    if self.stop_event.is_set() and not self.mgmuse_retry_q and not self.main_q:
+                        return
+                    if self._all_work_finished_locked():
+                        return
+                    if self._is_mgmuse_in_cooldown():
+                        self.cv.wait(timeout=15.0)
+                        continue
+                    if self.mgmuse_retry_q:
+                        task = self.mgmuse_retry_q.popleft()
+                        break
+                    if self.main_q:
+                        task = self.main_q.popleft()
+                        break
+                    self.cv.wait(timeout=2.0)
+                self.in_flight += 1
+                self.mgmuse_active += 1
+
+            try:
+                res = topai_api.execute_single_clip_task(
+                    self.cfg,
+                    self.runs_dir,
+                    task.story_id,
+                    task.idx,
+                    provider="mgmuse",
+                    use_adjust_note=(task.pass_idx > 0),
+                    mode=self.mode,
+                    story_lock=self.story_locks[task.story_id],
+                    topai_key_ring=self.topai_keys,
+                    mgmuse_keys=self.mgmuse_keys,
+                    mgmuse_upload_cache=self.mgmuse_upload_cache,
+                    topai_upload_cache=self.topai_upload_cache,
+                    upload_cache_lock=self.upload_cache_lock,
+                    mgmuse_worker_slot=worker_id - 1,
+                )
+            except Exception as exc:
+                res = {"status": "infra_error", "provider": "mgmuse", "error": str(exc)}
+            finally:
+                with self.cv:
+                    self.in_flight -= 1
+                    self.mgmuse_active -= 1
+                    self.cv.notify_all()
+
+            self._handle_result(task, "mgmuse", res)
+
+    def _topai_worker_loop(self, worker_id: int, allow_overflow: bool) -> None:
+        while True:
+            task: ClipTask | None = None
+            with self.cv:
+                while True:
+                    if self.stop_event.is_set() and not self.topai_q and not self.main_q:
+                        return
+                    if self._all_work_finished_locked():
+                        return
+                    if self.topai_q:
+                        task = self.topai_q.popleft()
+                        break
+                    # Hybrid overflow: pull from main_q ONLY when main_q has more than mgmuse_workers clips
+                    # (tail-conservation guard ensures the last <=12 clips render on MGMUSE 170d!)
+                    # OR when MGMUSE is disabled / cooling down.
+                    mg_down = self.mgmuse_workers == 0 or self._is_mgmuse_in_cooldown()
+                    if allow_overflow and self.main_q and (mg_down or len(self.main_q) > self.mgmuse_workers):
+                        task = self.main_q.popleft()
+                        break
+                    if allow_overflow and self.mgmuse_retry_q and mg_down:
+                        task = self.mgmuse_retry_q.popleft()
+                        break
+                    self.cv.wait(timeout=2.0)
+                self.in_flight += 1
+                self.topai_active += 1
+
+            try:
+                res = topai_api.execute_single_clip_task(
+                    self.cfg,
+                    self.runs_dir,
+                    task.story_id,
+                    task.idx,
+                    provider="topai",
+                    use_adjust_note=(task.pass_idx > 0),
+                    mode=self.mode,
+                    story_lock=self.story_locks[task.story_id],
+                    topai_key_ring=self.topai_keys,
+                    mgmuse_keys=self.mgmuse_keys,
+                    topai_models_cache=self._get_topai_models(),
+                    mgmuse_upload_cache=self.mgmuse_upload_cache,
+                    topai_upload_cache=self.topai_upload_cache,
+                    upload_cache_lock=self.upload_cache_lock,
+                    mgmuse_worker_slot=worker_id - 1,
+                )
+            except Exception as exc:
+                res = {"status": "infra_error", "provider": "topai", "error": str(exc)}
+            finally:
+                with self.cv:
+                    self.in_flight -= 1
+                    self.topai_active -= 1
+                    self.cv.notify_all()
+
+            if res.get("status") == "provider_cooldown":
+                time.sleep(30.0)
+            self._handle_result(task, "topai", res)
 
 
 def _collect_story_summary(
@@ -111,7 +627,6 @@ def _collect_story_summary(
     vmap = state.get("videos", {}) if isinstance(state.get("videos"), dict) else {}
     videos_done = sum(1 for i in range(1, 11) if vmap.get(f"{i:02d}") == "done")
     videos_failed = sum(1 for i in range(1, 11) if vmap.get(f"{i:02d}") == "failed")
-
     hook_val = run_payload.get("hook_validation") or {}
     scripts_val = run_payload.get("scripts_validation") or {}
     novel_asm = run_payload.get("novel_assemble") or {}
@@ -139,84 +654,14 @@ def _collect_story_summary(
     }
     if not ok:
         failed_step = run_payload.get("failed_step")
-        step_err = None
         steps = run_payload.get("steps")
-        if isinstance(steps, dict) and failed_step and isinstance(steps.get(failed_step), dict):
-            step_err = steps[failed_step].get("error")
+        step_err = steps.get(failed_step, {}).get("error") if (isinstance(steps, dict) and failed_step and isinstance(steps.get(failed_step), dict)) else None
         item["failed_step"] = failed_step
-        item["error"] = (
-            run_payload.get("error")
-            or step_err
-            or (stderr_text.strip()[-500:] if stderr_text else f"exit {returncode}")
-        )
+        item["error"] = run_payload.get("error") or step_err or (stderr_text.strip()[-500:] if stderr_text else f"exit {returncode}")
     return item
 
 
-def _run_one_slot(
-    slot_idx: int,
-    *,
-    mode: str,
-    publish: bool,
-    with_video: bool,
-    video_workers: int,
-    force_new: bool,
-    claim_lock: threading.Lock,
-    claimed_ids: set[str],
-    stop_event: threading.Event,
-) -> dict[str, Any]:
-    if stop_event.is_set():
-        return {"slot": slot_idx, "skipped": True, "reason": "stopped_due_to_quota_or_abort"}
-
-    claimed = _claim_next_story(force_new=force_new, claim_lock=claim_lock, claimed_ids=claimed_ids)
-    if not claimed.get("ok"):
-        return {
-            "slot": slot_idx,
-            "ok": False,
-            "story_id": None,
-            "failed_step": "start-from-sheet",
-            "error": claimed.get("error"),
-        }
-
-    story_id = str(claimed["story_id"])
-    cmd = [
-        sys.executable,
-        str(SCRIPT_DIR / "openai_content.py"),
-        "run-part1",
-        "--story-id",
-        story_id,
-        "--mode",
-        mode,
-        "--video-workers",
-        str(video_workers),
-        "--no-quota",
-        "--compact",
-    ]
-    if claimed.get("resumed") or not force_new:
-        cmd.append("--resume")
-    if publish:
-        cmd.append("--publish")
-    if with_video:
-        cmd.append("--with-video")
-
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUNBUFFERED"] = "1"
-    env["OPENAI_TRACK_QUOTA"] = "0"
-
-    t0 = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
-    elapsed = time.monotonic() - t0
-    payload = _parse_last_json(proc.stdout)
-    if _is_quota_error(payload, proc.stderr, proc.stdout):
-        stop_event.set()
-
-    cfg = pm.load_config()
-    runs_dir = pm.get_runs_dir(cfg)
-    summary = _collect_story_summary(cfg, runs_dir, story_id, payload, proc.returncode, elapsed, proc.stderr)
-    summary["slot"] = slot_idx
-    if _is_quota_error(payload, proc.stderr, proc.stdout):
-        summary["quota_exhausted"] = True
-    return summary
+_REPORT_WRITE_LOCK = threading.Lock()
 
 
 def _write_batch_reports(
@@ -227,51 +672,70 @@ def _write_batch_reports(
 ) -> tuple[Path, Path]:
     latest_json = runs_dir / "batch_latest.json"
     latest_md = runs_dir / "batch_latest.md"
-
     text_json = json.dumps(report, ensure_ascii=False, indent=2)
-    if write_stamped:
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        json_path = runs_dir / f"batch_{stamp}.json"
-        json_path.write_text(text_json, encoding="utf-8")
-    latest_json.write_text(text_json, encoding="utf-8")
-
+    vp = report.get("video_pool") or {}
     md_lines = [
-        "# Batch Run Summary",
+        "# Batch Run Summary (2-Pipeline Hybrid)",
         "",
-        f"- Started: `{report['started_at']}` | Finished: `{report['finished_at']}` | Elapsed: `{report['elapsed_sec']}s`",
-        f"- Requested: `{report['count']}` | Parallel: `{report['parallel']}` | Video workers/story: `{report['video_workers']}` | Mode: `{report['mode']}`",
-        f"- Result: **{report['succeeded']}/{report['attempted']} succeeded** (skipped: {report['skipped']}, quota_stopped: {report['quota_stopped']})",
+        f"- Started: `{report['started_at']}` | Updated: `{report['finished_at']}` | Elapsed: `{report['elapsed_sec']}s`",
+        f"- Requested: `{report['count']}` | Content Parallel: `{report['parallel']}` | Buffer: `{report.get('buffer_stories', 100)}` | "
+        f"MGMUSE Workers: `{report.get('mgmuse_workers')}` | TopAI SV59 Workers: `{report.get('topai_workers')}`",
+        f"- Content: **{report['succeeded']}/{report['attempted']} OK** | Videos: **{vp.get('clips_done', 0)}/{vp.get('clips_enqueued', 0)}** "
+        f"(MGMUSE={vp.get('mgmuse_done', 0)}, TopAI={vp.get('topai_done', 0)}, fail={vp.get('clips_failed', 0)})",
         "",
-        "| Story ID | Title | OK | Hook | Scripts | Images | Novel Words | Videos | Elapsed | Export Dir |",
-        "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |",
+        "| Story ID | Title | Content | Videos | Elapsed | Export Dir |",
+        "| --- | --- | --- | ---: | ---: | --- |",
     ]
     for s in report["stories"]:
         if s.get("skipped"):
             continue
         md_lines.append(
             f"| `{s.get('story_id') or '-'}` | {s.get('title') or '-'} | {'PASS' if s.get('ok') else 'FAIL'} "
-            f"| {s.get('hook_ok')} ({s.get('hook_words') or '-'}) | {s.get('scripts_ok')} | {s.get('images_ok')} "
-            f"| {s.get('novel_words') or '-'} | {s.get('videos_done') or '-'} | {s.get('elapsed_sec', '-')}s "
-            f"| `{s.get('export_dir') or '-'}` |"
+            f"| {s.get('videos_done') or '-'} | {s.get('elapsed_sec', '-')}s | `{s.get('export_dir') or '-'}` |"
         )
-    latest_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    text_md = "\n".join(md_lines) + "\n"
+    with _REPORT_WRITE_LOCK:
+        if write_stamped:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            (runs_dir / f"batch_{stamp}.json").write_text(text_json, encoding="utf-8")
+        tmp_j = runs_dir / f"batch_latest.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp_j.write_text(text_json, encoding="utf-8")
+        pm.atomic_replace(tmp_j, latest_json)
+        tmp_m = runs_dir / f"batch_latest.md.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp_m.write_text(text_md, encoding="utf-8")
+        pm.atomic_replace(tmp_m, latest_md)
     return latest_json, latest_md
+
+
+def _trigger_excel_sync(workers: int = 4) -> None:
+    excel_script = SCRIPT_DIR / "export_review_excel.py"
+    if not excel_script.exists():
+        return
+    try:
+        subprocess.run(
+            [sys.executable, str(excel_script), "--workers", str(max(1, workers))],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=600,
+        )
+    except Exception:
+        pass
 
 
 def cmd_run(args: argparse.Namespace) -> int:
     cfg = pm.load_config()
     runs_dir = pm.get_runs_dir(cfg)
+    batch_cfg = cfg.get("batch", {})
+    topai_cfg = cfg.get("topai", {})
 
     count = max(1, int(args.count))
-    parallel = max(1, min(count, int(args.parallel)))
-    mode = str(args.mode or cfg.get("topai", {}).get("default_mode", "15s")).lower()
-    cfg_video_workers = int(cfg.get("topai", {}).get("parallel_workers", 10))
-    if args.video_workers is not None:
-        video_workers = max(1, int(args.video_workers))
-    elif parallel > 1:
-        video_workers = max(3, min(cfg_video_workers, 15 // parallel))
-    else:
-        video_workers = cfg_video_workers
+    parallel = max(1, min(count, int(args.parallel or batch_cfg.get("content_parallel", 6))))
+    mode = str(args.mode or topai_cfg.get("default_mode", "15s")).lower()
+    buffer_stories = max(1, int(args.buffer if args.buffer is not None else batch_cfg.get("buffer_stories", 100)))
+    mgmuse_workers = int(args.mgmuse_workers if args.mgmuse_workers is not None else batch_cfg.get("mgmuse_workers", 12))
+    topai_workers = int(args.topai_workers if args.topai_workers is not None else batch_cfg.get("topai_workers", 8))
+    excel_every = max(1, int(batch_cfg.get("excel_sync_every_n_stories", 10)))
 
     publish = not bool(args.no_publish)
     with_video = not bool(args.no_video)
@@ -280,84 +744,186 @@ def cmd_run(args: argparse.Namespace) -> int:
     claim_lock = threading.Lock()
     claimed_ids: set[str] = set()
     stop_event = threading.Event()
+    results_lock = threading.Lock()
+    results: list[dict[str, Any]] = []
     started_at = pm.now_iso()
     t0 = time.monotonic()
 
-    results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=parallel) as pool:
-        futures = [
-            pool.submit(
-                _run_one_slot,
-                idx,
-                mode=mode,
-                publish=publish,
-                with_video=with_video,
-                video_workers=video_workers,
-                force_new=force_new,
-                claim_lock=claim_lock,
-                claimed_ids=claimed_ids,
-                stop_event=stop_event,
-            )
-            for idx in range(1, count + 1)
+    buffer_sem = threading.Semaphore(buffer_stories) if with_video else None
+    excel_pool = ThreadPoolExecutor(max_workers=1)
+    excel_fut: Any = None
+    finalized_counter = {"n": 0}
+
+    def _refresh_report(in_progress: bool = True, write_stamped: bool = False) -> tuple[Path, Path]:
+        with results_lock:
+            snap_stories = sorted(results, key=lambda x: int(x.get("slot", 999)))
+        att = [r for r in snap_stories if not r.get("skipped")]
+        ok_cnt = sum(1 for r in att if r.get("ok"))
+        skip_cnt = sum(1 for r in snap_stories if r.get("skipped"))
+        vp_snap = video_pool.snapshot() if video_pool is not None else {}
+        rep = {
+            "ok": (not in_progress) and (len(att) - ok_cnt == 0) and ok_cnt > 0 and not stop_event.is_set(),
+            "in_progress": in_progress,
+            "started_at": started_at,
+            "finished_at": pm.now_iso(),
+            "elapsed_sec": round(time.monotonic() - t0, 1),
+            "count": count,
+            "parallel": parallel,
+            "buffer_stories": buffer_stories,
+            "mgmuse_workers": mgmuse_workers if with_video else 0,
+            "topai_workers": topai_workers if with_video else 0,
+            "mode": mode,
+            "publish": publish,
+            "with_video": with_video,
+            "attempted": len(att),
+            "succeeded": ok_cnt,
+            "failed": len(att) - ok_cnt,
+            "skipped": skip_cnt,
+            "quota_stopped": stop_event.is_set(),
+            "video_pool": vp_snap,
+            "stories": snap_stories,
+        }
+        return _write_batch_reports(runs_dir, rep, write_stamped=write_stamped)
+
+    def _on_story_finalized(sid: str, done_c: int, fail_c: int) -> None:
+        nonlocal excel_fut
+        exp_dir = pm.resolve_export_dir(cfg, runs_dir, sid)
+        with results_lock:
+            for item in results:
+                if item.get("story_id") == sid:
+                    item["videos_done"] = f"{done_c}/10"
+                    item["videos_failed"] = fail_c
+                    item["video_status"] = "done" if done_c == 10 else "in_progress"
+                    if exp_dir:
+                        item["export_dir"] = str(exp_dir)
+            finalized_counter["n"] += 1
+            n_fin = finalized_counter["n"]
+        _refresh_report(in_progress=True, write_stamped=False)
+        if n_fin % excel_every == 0 and (excel_fut is None or excel_fut.done()):
+            excel_fut = excel_pool.submit(_trigger_excel_sync, 4)
+
+    video_pool: GlobalVideoPool | None = None
+    if with_video:
+        video_pool = GlobalVideoPool(
+            cfg,
+            runs_dir,
+            mode=mode,
+            mgmuse_workers=mgmuse_workers,
+            topai_workers=topai_workers,
+            buffer_sem=buffer_sem,
+            on_story_finalized=_on_story_finalized,
+            stop_event=stop_event,
+        )
+        video_pool.start()
+        if not force_new:
+            # When --resume-existing is active, also drain existing valid Part-1 stories whose videos were interrupted
+            manifest0 = pm.load_manifest(runs_dir)
+            pending_p1: list[str] = []
+            for s in manifest0.get("stories", []):
+                if s.get("content_status") != "done" or s.get("video_status") == "done":
+                    continue
+                ed_raw = s.get("export_dir")
+                if not ed_raw or not Path(ed_raw).exists():
+                    continue
+                sdir0 = pm.resolve_story_dir(cfg, runs_dir, s["story_id"])
+                if not (sdir0 / "state.json").exists():
+                    continue
+                pending_p1.append(s["story_id"])
+            for p1_sid in pending_p1:
+                claimed_ids.add(p1_sid)
+                video_pool.enqueue_story(p1_sid, release_buffer=False)
+            if pending_p1:
+                _log(f"[VideoPool] Auto-resumed {len(pending_p1)} existing Part-1 stories into video pool: {', '.join(pending_p1[:8])}{'...' if len(pending_p1) > 8 else ''}")
+
+    def _produce_one(slot_idx: int) -> dict[str, Any]:
+        if stop_event.is_set():
+            return {"slot": slot_idx, "skipped": True, "reason": "stopped_due_to_quota"}
+        if buffer_sem is not None:
+            while not buffer_sem.acquire(timeout=1.0):
+                if stop_event.is_set():
+                    return {"slot": slot_idx, "skipped": True, "reason": "stopped_due_to_quota"}
+
+        claimed = _claim_next_story(force_new=force_new, claim_lock=claim_lock, claimed_ids=claimed_ids)
+        if not claimed.get("ok"):
+            if buffer_sem is not None:
+                buffer_sem.release()
+            return {"slot": slot_idx, "ok": False, "story_id": None, "failed_step": "start-from-sheet", "error": claimed.get("error")}
+
+        sid = str(claimed["story_id"])
+        cmd = [
+            sys.executable,
+            str(SCRIPT_DIR / "openai_content.py"),
+            "run-part1",
+            "--story-id",
+            sid,
+            "--mode",
+            mode,
+            "--no-quota",
+            "--skip-excel",
+            "--compact",
         ]
-        for fut in as_completed(futures):
-            results.append(fut.result())
-            partial_sorted = sorted(results, key=lambda x: int(x.get("slot", 999)))
-            partial_att = [r for r in partial_sorted if not r.get("skipped")]
-            partial_ok = sum(1 for r in partial_att if r.get("ok"))
-            partial_skip = sum(1 for r in partial_sorted if r.get("skipped"))
-            _write_batch_reports(
-                runs_dir,
-                {
-                    "ok": False,
-                    "in_progress": True,
-                    "started_at": started_at,
-                    "finished_at": pm.now_iso(),
-                    "elapsed_sec": round(time.monotonic() - t0, 1),
-                    "count": count,
-                    "parallel": parallel,
-                    "video_workers": video_workers,
-                    "mode": mode,
-                    "publish": publish,
-                    "with_video": with_video,
-                    "attempted": len(partial_att),
-                    "succeeded": partial_ok,
-                    "failed": len(partial_att) - partial_ok,
-                    "skipped": partial_skip,
-                    "quota_stopped": stop_event.is_set(),
-                    "stories": partial_sorted,
-                },
-                write_stamped=False,
-            )
+        if claimed.get("resumed") or not force_new:
+            cmd.append("--resume")
+        if publish:
+            cmd.append("--publish")
 
-    results.sort(key=lambda x: int(x.get("slot", 999)))
-    attempted = [r for r in results if not r.get("skipped")]
-    succeeded = sum(1 for r in attempted if r.get("ok"))
-    skipped = sum(1 for r in results if r.get("skipped"))
-    failed = len(attempted) - succeeded
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["OPENAI_TRACK_QUOTA"] = "0"
 
-    report = {
-        "ok": failed == 0 and succeeded > 0 and not stop_event.is_set(),
-        "started_at": started_at,
-        "finished_at": pm.now_iso(),
-        "elapsed_sec": round(time.monotonic() - t0, 1),
-        "count": count,
-        "parallel": parallel,
-        "video_workers": video_workers,
-        "mode": mode,
-        "publish": publish,
-        "with_video": with_video,
-        "attempted": len(attempted),
-        "succeeded": succeeded,
-        "failed": failed,
-        "skipped": skipped,
-        "quota_stopped": stop_event.is_set(),
-        "stories": results,
-    }
-    latest_json, latest_md = _write_batch_reports(runs_dir, report)
+        st0 = time.monotonic()
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
+        elapsed = time.monotonic() - st0
+        payload = _parse_last_json(proc.stdout)
+        if _is_quota_error(payload, proc.stderr, proc.stdout):
+            stop_event.set()
+
+        summary = _collect_story_summary(cfg, runs_dir, sid, payload, proc.returncode, elapsed, proc.stderr)
+        summary["slot"] = slot_idx
+        if _is_quota_error(payload, proc.stderr, proc.stdout):
+            summary["quota_exhausted"] = True
+
+        with results_lock:
+            results.append(summary)
+
+        # Immediately push 10 clips into Pipeline 2 (Global Video Pool) without waiting!
+        if video_pool is not None:
+            if summary.get("ok") and summary.get("content_status") == "done":
+                video_pool.enqueue_story(sid)
+            elif buffer_sem is not None:
+                buffer_sem.release()
+
+        _refresh_report(in_progress=True, write_stamped=False)
+        return summary
+
+    try:
+        with ThreadPoolExecutor(max_workers=parallel) as content_pool:
+            futs = [content_pool.submit(_produce_one, i) for i in range(1, count + 1)]
+            for f in as_completed(futs):
+                try:
+                    f.result()
+                except Exception as exc:
+                    _log(f"[Producer] Worker exception: {exc}")
+
+        if video_pool is not None:
+            video_pool.mark_producer_done()
+            _log("[Batch] All Content Producer jobs finished; waiting for Global Video Pool to drain...")
+            video_pool.wait_until_drained()
+
+        if excel_fut is not None:
+            try:
+                excel_fut.result()
+            except Exception:
+                pass
+        _trigger_excel_sync(workers=8)
+    finally:
+        excel_pool.shutdown(wait=False)
+
+    latest_json, latest_md = _refresh_report(in_progress=False, write_stamped=True)
+    report = json.loads(latest_json.read_text(encoding="utf-8"))
     report["batch_report_json"] = str(latest_json)
     report["batch_report_md"] = str(latest_md)
-
     if getattr(args, "compact", False):
         print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
     else:
@@ -365,19 +931,63 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_drain_videos(args: argparse.Namespace) -> int:
+    """Drain all existing Part-1 stories in manifest.json using the Hybrid Global Video Pool."""
+    cfg = pm.load_config()
+    runs_dir = pm.get_runs_dir(cfg)
+    batch_cfg = cfg.get("batch", {})
+    mode = str(args.mode or cfg.get("topai", {}).get("default_mode", "15s")).lower()
+    mgmuse_workers = int(args.mgmuse_workers if args.mgmuse_workers is not None else batch_cfg.get("mgmuse_workers", 12))
+    topai_workers = int(args.topai_workers if args.topai_workers is not None else batch_cfg.get("topai_workers", 8))
+
+    manifest = pm.load_manifest(runs_dir)
+    if args.story_ids:
+        targets = list(args.story_ids)
+    else:
+        targets = [
+            s["story_id"]
+            for s in manifest.get("stories", [])
+            if s.get("content_status") == "done" and s.get("video_status") != "done"
+        ]
+    if not targets:
+        print(json.dumps({"ok": True, "drained": [], "message": "No pending Part-1 stories need videos."}))
+        return 0
+
+    pool = GlobalVideoPool(cfg, runs_dir, mode=mode, mgmuse_workers=mgmuse_workers, topai_workers=topai_workers)
+    pool.start()
+    for sid in targets:
+        pool.enqueue_story(sid)
+    pool.mark_producer_done()
+    pool.wait_until_drained()
+    _trigger_excel_sync(workers=8)
+    out = {"ok": True, "drained": targets, "video_pool": pool.snapshot()}
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Parallel batch runner for story-video-pipeline")
+    p = argparse.ArgumentParser(description="Decoupled 2-Pipeline Batch Orchestrator (Content Producer + Hybrid Global Video Pool)")
     sub = p.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="Claim and run N stories in parallel")
+
+    r = sub.add_parser("run", help="Run N stories across decoupled Content Producer + Hybrid Global Video Pool")
     r.add_argument("--count", type=int, default=5, help="Total stories to create (default: 5)")
-    r.add_argument("--parallel", type=int, default=2, help="Max concurrent stories (default: 2)")
-    r.add_argument("--mode", choices=["15s", "20s"], default=None, help="Video duration mode (default from config.json)")
-    r.add_argument("--video-workers", type=int, default=None, help="TopAI video workers per story (default: auto-scaled by --parallel)")
+    r.add_argument("--parallel", type=int, default=None, help="Content Producer concurrency (default from config.json: 6)")
+    r.add_argument("--buffer", type=int, default=None, help="Max stories buffered ahead of video pool (default: 100)")
+    r.add_argument("--mgmuse-workers", type=int, default=None, help="MGMUSE priority workers (default: 12)")
+    r.add_argument("--topai-workers", type=int, default=None, help="TopAI SV59 hybrid workers (default: 8; 0=MGMUSE-only + fallback)")
+    r.add_argument("--mode", choices=["15s"], default="15s", help="Video duration mode (15s)")
     r.add_argument("--no-publish", action="store_true", help="Skip CMS publishing")
-    r.add_argument("--no-video", action="store_true", help="Skip TopAI video generation")
-    r.add_argument("--resume-existing", action="store_true", help="Allow first slot to resume an existing in_progress story instead of --force-new")
+    r.add_argument("--no-video", action="store_true", help="Skip video generation (Content Producer only)")
+    r.add_argument("--resume-existing", action="store_true", help="Allow resuming existing in_progress story")
     r.add_argument("--compact", action="store_true", help="Print compact single-line JSON summary")
     r.set_defaults(func=cmd_run)
+
+    d = sub.add_parser("drain-videos", help="Drain pending Part-1 stories through the Hybrid Global Video Pool")
+    d.add_argument("--story-ids", nargs="*", default=None, help="Optional specific story IDs to drain")
+    d.add_argument("--mgmuse-workers", type=int, default=None, help="MGMUSE priority workers (default: 12)")
+    d.add_argument("--topai-workers", type=int, default=None, help="TopAI SV59 hybrid workers (default: 8; 0=MGMUSE-only + fallback)")
+    d.add_argument("--mode", choices=["15s"], default="15s")
+    d.set_defaults(func=cmd_drain_videos)
     return p
 
 
