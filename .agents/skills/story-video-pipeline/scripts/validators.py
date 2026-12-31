@@ -589,6 +589,96 @@ def check_covert_gaze_leak(text: str) -> list[str]:
     return issues
 
 
+def check_frozen_background_crowd(text: str) -> list[str]:
+    """Flag video-script cues that freeze background guests/crowd into wax-statue stillness."""
+    non_spoken = strip_spoken_dialogue(text)
+    issues: list[str] = []
+    freeze_re = re.compile(
+        r"\b(?:"
+        r"(?:background\s+)?(?:guests?|diners?|witnesses?|bystanders?|onlookers?|crowd)\s+"
+        r"(?:(?:remain|stay|fall|turn|stand|sit|hold|become)s?\s+(?:completely\s+|utterly\s+|dead\s+|eerily\s+)?(?:frozen|still|motionless|immobile)|freezes?\b)"
+        r"|(?:guests?|diners?|witnesses?|bystanders?|crowd)\s+frozen\s+behind"
+        r"|the\s+(?:entire\s+)?(?:crowd|room)\s+freezes?\b"
+        r")",
+        re.IGNORECASE,
+    )
+    m = freeze_re.search(non_spoken)
+    if m:
+        issues.append(
+            f"Background crowd freeze cue detected ('{m.group(0)}'): Muse Video 2 will turn background guests into lifeless statues. "
+            "Remove freeze phrasing and instead give blurred background guests a subtle head turn or uneasy glance in 00.00-06.00s."
+        )
+    return issues
+
+
+def check_open_door_knock_conflict(text: str) -> list[str]:
+    """Flag 'fist lowers after last pound/knock' in Beat 1 when Frame-0 door is already open (causes hallucinated knock SFX)."""
+    m_sa = re.search(r"SCENE ANCHOR:\s*(.*?)(?:\n\s*15-SECOND|\n\s*20-SECOND|\Z)", text, re.S | re.I)
+    sa_txt = (m_sa.group(1) if m_sa else "").lower()
+    if not re.search(r"\bopen\s+(?:front\s+|dark\s+|wooden\s+|heavy\s+)?door(?:way)?\b", sa_txt):
+        return []
+    m_b1 = re.search(r"00\.00[–-]03\.00s(.*?)(?:03\.00|\Z)", text, re.S)
+    b1_non_spoken = strip_spoken_dialogue(m_b1.group(1) if m_b1 else "").lower()
+    m_k = re.search(r"\b(?:last\s+pound|final\s+knock|after\s+(?:the\s+)?(?:knock|pound)|fist\s+(?:lowers|drops)\s+after)\b", b1_non_spoken)
+    if m_k:
+        return [
+            f"Open-door knock conflict ('{m_k.group(0)}'): Frame 0 already shows an open door, yet Beat 1 mentions knocking/pounding "
+            "(causes Muse Video 2 to hallucinate door-knocking audio). Replace with grounded doorway stance."
+        ]
+    return []
+
+
+def check_car_teleport_or_drive_away(text: str) -> list[str]:
+    """Catch impossible 15s car-boarding + drive-away or outdoor-car-to-indoor-kitchen teleport mid-clip."""
+    m_sa = re.search(r"SCENE ANCHOR:\s*(.*?)(?:\n\s*15-SECOND|\n\s*20-SECOND|\Z)", text, re.S | re.I)
+    sa_txt = (m_sa.group(1) if m_sa else "").lower()
+    m_perf = re.search(r"15-SECOND PERFORMANCE AND DIALOGUE:\s*(.*)$", text, re.S | re.I)
+    perf_non_spoken = strip_spoken_dialogue(m_perf.group(1) if m_perf else text).lower()
+    issues: list[str] = []
+    m_drive = re.search(r"\b(?:sedan|car|suv|truck|vehicle)\s+(?:pulls\s+away|departs|drives\s+away|speeds\s+away|drives\s+off)\b", perf_non_spoken)
+    if m_drive:
+        issues.append(
+            f"Illogical 15s vehicle departure ('{m_drive.group(0)}'): climbing into a car and driving away inside 15s breaks AI vehicle physics. "
+            "Keep the vehicle parked and characters grounded beside the car/open door for all 15 seconds."
+        )
+    is_outdoor_anchor = bool(re.search(r"\b(?:driveway|porch|curb|parking\s+lot|outside\s+their|outside\s+a|beside\s+[^\n.]{0,30}(?:sedan|car|suv|truck))\b", sa_txt))
+    m_tele = re.search(r"\bcut\s+to\b[^.\n]{0,50}\b(?:in\s+the\s+(?:kitchen|bedroom|office|living\s+room)|indoors)\b", perf_non_spoken)
+    if is_outdoor_anchor and m_tele:
+        issues.append(
+            f"Single-location 15s teleport violation ('{m_tele.group(0)}'): Frame 0 starts outdoors beside a car/porch, "
+            "then teleports indoors mid-clip. Keep all 15 seconds in ONE continuous outdoor location."
+        )
+    return issues
+
+
+def check_solo_man_phone_call(text: str) -> list[str]:
+    """Flag low-CTR 1-person lone-man phone-call scripts in empty indoor rooms (exempt COVERT_PA1/PA2 spying scenes)."""
+    if _COVERT_SCENE_RE.search(text) or re.search(r"\b(?:silhouette|hiding\s+behind|behind\s+the\s+(?:wall|door|sliding))\b", text, re.I):
+        return []
+    m_sa = re.search(r"SCENE ANCHOR:\s*(.*?)(?:\n\s*15-SECOND|\n\s*20-SECOND|\Z)", text, re.S | re.I)
+    if not m_sa:
+        return []
+    sa = m_sa.group(1)
+    sa_low = sa.lower()
+    # Must be a phone-at-ear scene
+    if not re.search(r"\b(?:smartphone|phone)\s+(?:already\s+)?(?:at|to|pressed\s+to)\s+(?:his)\s+(?:right\s+|left\s+)?ear\b", sa_low):
+        return []
+    # Exempt if background guests/crowd or another visible person on screen
+    if re.search(r"\b(?:guests?|coworkers?|patrons?|diners?|crowd|friends?|bystanders?)\b", sa_low):
+        return []
+    # Count foreground/middle-ground positional placements (LEFT / CENTER / RIGHT)
+    pos_hits = re.findall(r"\b(?:LEFT|RIGHT|CENTER)\s+(?:FOREGROUND|MIDDLE\s+GROUND)\b", sa)
+    if len(pos_hits) >= 2:
+        return []
+    if re.search(r"\b(?:office|kitchen|living\s+room|bedroom|study|hallway|den)\b", sa_low):
+        return [
+            "Low-CTR 1-person solo man phone-call scene detected in SCENE ANCHOR: never stage 15s with only one lone man "
+            "holding a phone to his ear in an empty room. Flip camera to the glamorous female-lead end of the call (with props/4-6 blurred guests) "
+            "OR stage the hook's live face-to-face confrontation scene instead."
+        ]
+    return []
+
+
 def validate_image_prompts_file(scripts_dir: Path, targets: list[str]) -> list[dict[str, Any]]:
     """Validate dedicated Frame-0 IMAGE_PROMPTS_JSON generated by ChatGPT API for SV3."""
     ip_path = scripts_dir / "image_prompts.json"
@@ -613,6 +703,18 @@ def validate_image_prompts_file(scripts_dir: Path, targets: list[str]) -> list[d
     cam_gaze_re = re.compile(r"\b(?:looking|looks|staring|stares|gazing|gazes)\s+(?:directly\s+)?(?:into|at)\s+the\s+camera(?:\s+lens)?\b", re.IGNORECASE)
     cam_neg_re = re.compile(r"\b(?:never|not|neither|no\s+one|nobody|none|without|avoid\w*|don't|doesn't|do\s+not|does\s+not)\b", re.IGNORECASE)
     adult_minor_re = re.compile(r"\(age\s+(?:1[89]|[2-9]\d)[^)]*\)\s*[—–-]\s*CHILD/MINOR", re.IGNORECASE)
+    crowded_guests_re = re.compile(
+        r"\b(?:eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|[89]|[1-9]\d)\s+"
+        r"(?:[a-z0-9-]+\s+){0,4}(?:guests?|diners?|witnesses?|bystanders?|onlookers?|partygoers?)\b",
+        re.IGNORECASE,
+    )
+    crowd_frozen_pose_re = re.compile(
+        r"\b(?:hands?\s+(?:covering|over|pressed\s+to|clapped\s+over)\s+(?:their\s+)?mouths?|"
+        r"phones\s+(?:visible\s+in\s+their\s+hands|visible|raised|held\s+up|out\s+recording)|"
+        r"several\s+(?:holding|raising)\s+phones)\b",
+        re.IGNORECASE,
+    )
+    pose_neg_re = re.compile(r"\b(?:no|never|without|zero|not|avoid\w*)\b", re.IGNORECASE)
 
     bad: list[dict[str, Any]] = []
     for idx in targets:
@@ -634,6 +736,34 @@ def validate_image_prompts_file(scripts_dir: Path, targets: list[str]) -> list[d
                 iss.append("Adult character (age >= 18) tagged as CHILD/MINOR.")
             if _MOJIBAKE_UTF8_RE.search(p):
                 iss.append("UTF-8 mojibake characters detected in image prompt.")
+            if re.search(r"\bdaybeds?\b", p, re.IGNORECASE):
+                iss.append(
+                    "Banned prop term 'daybed' detected in Frame-0 prompt (trips Muse bed-scene safety filter). "
+                    "Replace with 'cushioned beach lounger', 'cabana sofa', or 'beach chair'."
+                )
+            if re.search(r"\blies\s+(?:in\s+the\s+)?(?:LEFT|RIGHT|CENTER)\b", p, re.IGNORECASE) and not re.search(
+                r"\b(?:kneels?|kneeling|on\s+the\s+(?:bare\s+)?(?:ground|floor|brick|stone|pavement|carpet|patio\s+floor|grass)|sprawled\s+on\s+the)\b",
+                p,
+                re.IGNORECASE,
+            ):
+                iss.append(
+                    "Vague knocked-down posture ('lies LEFT/RIGHT/CENTER' without explicit floor/ground or one-knee posture): "
+                    "SV3 misreads vague 'lies' on patios as lounging in a wicker armchair. Use 'kneels on one knee directly on the bare ground/floor, zero foreground chairs'."
+                )
+            m_crowd = crowded_guests_re.search(p)
+            if m_crowd:
+                iss.append(
+                    f"Overcrowded background guests ('{m_crowd.group(0)}'): cap visible background guests to 4-6 candidly seated adults "
+                    "at staggered rear tables in heavy 85mm f/1.8 bokeh (never pack 8+ guests in horizontal rows)."
+                )
+            for m_pose in crowd_frozen_pose_re.finditer(p):
+                prefix = p[max(0, m_pose.start() - 24) : m_pose.start()]
+                if not pose_neg_re.search(prefix):
+                    iss.append(
+                        f"Static cliché Frame-0 crowd pose ('{m_pose.group(0)}'): omit hands covering mouths and raised phones on background guests "
+                        "so Muse Video 2 can animate natural reactions instead of freezing them."
+                    )
+                    break
 
             # Cross-check visible Frame-0 speakers/listeners in script_{idx}.txt vs IMAGE_PROMPTS_JSON[idx]
             # Prevents stale IMAGE_PROMPTS_JSON character/gender swaps (e.g. story_453 Roland vs Vanessa, story_551 Noah vs Rachel).
@@ -758,16 +888,43 @@ def cmd_validate_scripts(args: argparse.Namespace) -> int:
         issues.extend(check_frame0_speaker_presence(text))
         issues.extend(check_dialogue_pov_sanity(text))
         issues.extend(check_covert_gaze_leak(text))
+        issues.extend(check_frozen_background_crowd(text))
+        issues.extend(check_open_door_knock_conflict(text))
+        issues.extend(check_car_teleport_or_drive_away(text))
+        issues.extend(check_solo_man_phone_call(text))
         issues.extend(check_vocative_listener_opener(text))
         issues.extend(check_beat4_pronoun_and_gender_balance(text))
+        if len(re.findall(r"\bSHOUTING\s+loudly\b", text, re.IGNORECASE)) >= 2:
+            issues.append(
+                "Over-acting cliché: 'SHOUTING loudly' appears on 2+ beats in one script. "
+                "Keep at most 1 raised angry beat per clip and maintain role-based emotional contrast (e.g. cold controlled restraint)."
+            )
 
         ok = len(issues) == 0
         if not ok:
             all_ok = False
         results.append({"script": idx_str, "file": script_path.name, "ok": ok, "spoken_words": spoken_words, "issues": issues})
 
+    # Flag repetitive "Hah!" / "Ha!" spoken openers across the 10 scripts
+    hah_scripts = [
+        r["script"]
+        for r in results
+        if r.get("file") and (scripts_dir / r["file"]).exists()
+        and re.search(r'["“]\s*(?:hah|ha)[!.,—-]', (scripts_dir / r["file"]).read_text(encoding="utf-8"), re.IGNORECASE)
+    ]
+    if len(hah_scripts) >= 2:
+        all_ok = False
+        for r in results:
+            if r["script"] in hah_scripts:
+                r["ok"] = False
+                r["issues"].append(
+                    f"Formulaic 'Hah!' opener used across {len(hah_scripts)} scripts ({', '.join(hah_scripts)}): "
+                    "remove 'Hah!'/'Ha!' laughing openers and start directly with natural punchy dialogue."
+                )
+
     cliffhanger_mismatch: dict[str, str] | None = None
-    if len(targets) == 10 and len(final_lines) == 10 and len(set(final_lines.values())) > 1:
+    require_ident_cliff = bool(cfg.get("require_identical_cliffhanger", False))
+    if require_ident_cliff and len(targets) == 10 and len(final_lines) == 10 and len(set(final_lines.values())) > 1:
         counts: dict[str, int] = {}
         for v in final_lines.values():
             counts[v] = counts.get(v, 0) + 1

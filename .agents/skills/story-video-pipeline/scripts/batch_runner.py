@@ -23,6 +23,7 @@ import collections
 import dataclasses
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -36,6 +37,7 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import flowsmuse_api  # noqa: E402
+import image_gen  # noqa: E402
 import mgmuse_api  # noqa: E402
 import pipeline_manager as pm  # noqa: E402
 import topai_api  # noqa: E402
@@ -83,6 +85,7 @@ def _claim_next_story(
     force_new: bool,
     claim_lock: threading.Lock,
     claimed_ids: set[str],
+    row_index: int | None = None,
 ) -> dict[str, Any]:
     def _invoke(use_force_new: bool) -> tuple[int, dict[str, Any], str]:
         cmd = [
@@ -91,6 +94,8 @@ def _claim_next_story(
             "start-from-sheet",
             "--compact",
         ]
+        if row_index is not None:
+            cmd.extend(["--row-index", str(row_index)])
         if use_force_new:
             cmd.append("--force-new")
         elif claimed_ids:
@@ -124,6 +129,8 @@ class ClipTask:
     mgmuse_frame0_blocked: bool = False
     flowsmuse_frame0_blocked: bool = False
     no_soften_on_policy: bool = False
+    is_h3_priority: bool = False
+    image_softened: bool = False
     infra_retries: int = 0
     errors: list[str] = dataclasses.field(default_factory=list)
 
@@ -159,6 +166,9 @@ class GlobalVideoPool:
         self.mgmuse_workers = max(0, int(mgmuse_workers)) if self.mgmuse_keys else 0
         self.flowsmuse_workers = max(0, int(flowsmuse_workers)) if self.flowsmuse_keys else 0
         self.topai_overflow_workers = max(0, int(topai_workers)) if self.topai_keys else 0
+        self.h3_workers = max(0, int(cfg.get("batch", {}).get("h3_workers", 8))) if self.topai_keys else 0
+        self.h3_emergency_fallback = bool(cfg.get("batch", {}).get("h3_emergency_fallback_after_muse_exhausted", True))
+        self.image_soften_retry_enabled = bool(cfg.get("batch", {}).get("image_soften_retry_on_policy", True))
         # Even in economy mode (topai_workers=0), keep 2 fallback-only threads to rescue cheap-tier failures
         self.topai_fallback_only_workers = (
             2 if (self.topai_overflow_workers == 0 and self.topai_keys and (self.mgmuse_workers + self.flowsmuse_workers) > 0) else 0
@@ -175,11 +185,13 @@ class GlobalVideoPool:
         self.flowsmuse_retry_q: collections.deque[ClipTask] = collections.deque()
         self.main_q: collections.deque[ClipTask] = collections.deque()
         self.topai_q: collections.deque[ClipTask] = collections.deque()
+        self.h3_q: collections.deque[ClipTask] = collections.deque()
 
         self.in_flight = 0
         self.mgmuse_active = 0
         self.flowsmuse_active = 0
         self.topai_active = 0
+        self.h3_active = 0
         self.producer_done = False
 
         self.story_locks: dict[str, threading.Lock] = {}
@@ -204,6 +216,8 @@ class GlobalVideoPool:
             "mgmuse_done": 0,
             "flowsmuse_done": 0,
             "topai_done": 0,
+            "h3_done": 0,
+            "image_softened": 0,
             "stories_finalized": 0,
         }
         self._threads: list[threading.Thread] = []
@@ -248,10 +262,14 @@ class GlobalVideoPool:
             t = threading.Thread(target=self._topai_worker_loop, args=(i + 1, False), daemon=True, name=f"topai-fb-{i+1:02d}")
             self._threads.append(t)
             t.start()
+        for i in range(self.h3_workers):
+            t = threading.Thread(target=self._h3_worker_loop, args=(i + 1,), daemon=True, name=f"h3sv33-{i+1:02d}")
+            self._threads.append(t)
+            t.start()
         _log(
             f"[VideoPool] Started: {self.mgmuse_workers} MGMUSE + {self.flowsmuse_workers} MuseFlows priority workers + "
-            f"{self.topai_overflow_workers} TopAI SV59 hybrid workers "
-            f"(+{self.topai_fallback_only_workers} fallback-only)"
+            f"{self.topai_overflow_workers} TopAI Muse hybrid workers "
+            f"(+{self.topai_fallback_only_workers} fallback-only) + {self.h3_workers} H3 SV33 priority workers"
         )
 
     def enqueue_story(self, story_id: str, *, release_buffer: bool = True) -> int:
@@ -275,15 +293,25 @@ class GlobalVideoPool:
             if vmap.get(idx) == "done" and fname and (export_dir / fname).exists():
                 already_done += 1
                 continue
+            if vmap.get(idx) == "stopped_policy_no_soften":
+                continue
             if (story_dir / "scripts" / f"script_{idx}.txt").exists() and (story_dir / "images" / f"frame_{idx}.png").exists():
                 pending.append(idx)
 
-        # Detect sensitive-costume hooks (e.g. story_499 / Row 72 maid+blindfold, lingerie) that must NEVER auto-soften on policy fail
+        # Detect H3-priority rows (e.g. Row 72 / Hook #87 maid+blindfold) and sensitive-costume no-soften rows
         batch_cfg = self.cfg.get("batch", {})
-        no_soften_rows = {int(x) for x in (batch_cfg.get("no_soften_policy_rows") or [72, 131, 177])}
+        h3_priority_rows = {int(x) for x in (batch_cfg.get("h3_priority_rows") or [72])}
+        is_h3_priority = False
+        try:
+            if int(st.get("row_index") or 0) in h3_priority_rows:
+                is_h3_priority = True
+        except (TypeError, ValueError):
+            pass
+
+        no_soften_rows = {int(x) for x in (batch_cfg.get("no_soften_policy_rows") or [72])}
         no_soften_kws = [
             str(k).strip().lower()
-            for k in (batch_cfg.get("no_soften_policy_keywords") or ["blindfold", "french maid", "maid costume", "dressed as a maid", "lingerie"])
+            for k in (batch_cfg.get("no_soften_policy_keywords") or ["blindfold", "french maid", "maid costume", "dressed as a maid"])
             if str(k).strip()
         ]
         is_no_soften = False
@@ -315,7 +343,16 @@ class GlobalVideoPool:
             self.story_failed_clips[story_id] = 0
             self.story_remaining[story_id] = len(pending)
             for idx in pending:
-                self.main_q.append(ClipTask(story_id=story_id, idx=idx, no_soften_on_policy=is_no_soften))
+                t_obj = ClipTask(
+                    story_id=story_id,
+                    idx=idx,
+                    no_soften_on_policy=is_no_soften,
+                    is_h3_priority=(is_h3_priority and self.h3_workers > 0),
+                )
+                if t_obj.is_h3_priority:
+                    self.h3_q.append(t_obj)
+                else:
+                    self.main_q.append(t_obj)
                 self.stats["clips_enqueued"] += 1
             self.cv.notify_all()
 
@@ -359,6 +396,7 @@ class GlobalVideoPool:
             and not self.flowsmuse_retry_q
             and not self.main_q
             and not self.topai_q
+            and not self.h3_q
         )
 
     def _mark_clip_terminal(
@@ -400,6 +438,8 @@ class GlobalVideoPool:
                     self.stats["mgmuse_done"] += 1
                 elif provider == "flowsmuse":
                     self.stats["flowsmuse_done"] += 1
+                elif provider == "h3_sv33":
+                    self.stats["h3_done"] += 1
                 else:
                     self.stats["topai_done"] += 1
             else:
@@ -430,6 +470,140 @@ class GlobalVideoPool:
                 self.on_story_finalized(story_id, done_c, fail_c)
             except Exception:
                 pass
+
+    def _try_soften_frame0_image(self, task: ClipTask) -> bool:
+        """Tier-2 automatic Frame-0 image softening: ONLY runs after ALL Muse tiers reject/drift a clip.
+        Preserves full alluring glamour at Pass 0; softens only bare-chest/side-boob/daybed triggers on failure.
+        """
+        if not self.image_soften_retry_enabled or task.image_softened or task.no_soften_on_policy or not self.topai_keys:
+            return False
+        story_dir = pm.resolve_story_dir(self.cfg, self.runs_dir, task.story_id)
+        ip_path = story_dir / "scripts" / "image_prompts.json"
+        img_path = story_dir / "images" / f"frame_{task.idx}.png"
+        if not ip_path.exists():
+            return False
+        try:
+            prompts = json.loads(ip_path.read_text(encoding="utf-8"))
+            orig_p = str(prompts.get(task.idx) or "").strip()
+            if not orig_p:
+                return False
+            soft_p = re.sub(r"\bdaybeds?\b", "cushioned beach lounger", orig_p, flags=re.IGNORECASE)
+            soft_p = re.sub(
+                r"\bunbuttoned\s+([a-z-]+(?:\s+[a-z-]+){0,2})\s+linen\s+shirt(?:\s+revealing\s+his\s+tanned\s+chest)?",
+                r"relaxed \1 linen beach shirt with top two buttons undone",
+                soft_p,
+                flags=re.IGNORECASE,
+            )
+            soft_p = re.sub(r"\bplunging\s+(satin|linen|silk|cocktail)\b", r"fitted sweetheart-neck \1", soft_p, flags=re.IGNORECASE)
+            soft_p = re.sub(r"\bone\s+hand\s+on\s+his\s+open\s+chest\b", "one hand resting lightly on his shoulder", soft_p, flags=re.IGNORECASE)
+            if "no backless or side cutouts" not in soft_p.lower():
+                soft_p = soft_p.rstrip(".") + ", tasteful PG-13 glamour, no backless or side cutouts, no nudity."
+
+            slock = self.story_locks.get(task.story_id)
+            key = self.topai_keys[int(task.idx) % len(self.topai_keys)]
+            _log(f"[VideoPool] Tier-2 Image Soften: regenerating {task.story_id} frame_{task.idx}.png via SV3 after Muse policy/drift...")
+            image_gen.generate_via_topai(key, soft_p, img_path, cfg=self.cfg)
+            if not img_path.exists() or img_path.stat().st_size < 10_000:
+                return False
+
+            if slock is not None:
+                with slock:
+                    prompts[task.idx] = soft_p
+                    ip_path.write_text(json.dumps(prompts, indent=2, ensure_ascii=False), encoding="utf-8")
+                    sp = story_dir / "state.json"
+                    if sp.exists():
+                        st = json.loads(sp.read_text(encoding="utf-8"))
+                        st.setdefault("video_events", []).append(
+                            {"at": pm.now_iso(), "video": task.idx, "message": "Tier-2 Image Soften: tạo lại Frame-0 nhẹ hơn qua SV3 sau khi Muse từ chối/drift."}
+                        )
+                        topai_api._save_state_atomic(sp, st)
+
+            # Evict stale upload caches for this image path so Muse uploads the new softened image
+            img_s = str(img_path)
+            with self.upload_cache_lock:
+                for ck in [k for k in self.mgmuse_upload_cache if img_s in k]:
+                    del self.mgmuse_upload_cache[ck]
+                for ck in [k for k in self.flowsmuse_upload_cache if img_s in k]:
+                    del self.flowsmuse_upload_cache[ck]
+                for ck in [k for k in self.topai_upload_cache if img_s in k]:
+                    del self.topai_upload_cache[ck]
+
+            task.image_softened = True
+            task.pass_idx = 0
+            task.tried_mgmuse = False
+            task.tried_flowsmuse = False
+            task.tried_topai = False
+            task.mgmuse_frame0_blocked = False
+            task.flowsmuse_frame0_blocked = False
+            task.saw_mgmuse_policy = False
+            task.saw_flowsmuse_policy = False
+            task.saw_topai_policy = False
+            task.infra_retries = 0
+            with self.cv:
+                self.stats["image_softened"] += 1
+                self.main_q.append(task)
+                self.cv.notify_all()
+            _log(f"[VideoPool] Tier-2 Image Soften OK for {task.story_id} #{task.idx} -> re-queued to MGMUSE/MuseFlows!")
+            return True
+        except Exception as exc:
+            _log(f"[VideoPool] Tier-2 Image Soften failed for {task.story_id} #{task.idx}: {str(exc)[:160]}")
+            return False
+
+    def _h3_worker_loop(self, worker_id: int) -> None:
+        while True:
+            with self.cv:
+                while True:
+                    if self.stop_event.is_set() and not self.h3_q:
+                        return
+                    if self._all_work_finished_locked():
+                        return
+                    if self.h3_q:
+                        task = self.h3_q.popleft()
+                        break
+                    self.cv.wait(timeout=2.0)
+                self.in_flight += 1
+                self.h3_active += 1
+
+            try:
+                res = topai_api.execute_single_clip_task(
+                    self.cfg,
+                    self.runs_dir,
+                    task.story_id,
+                    task.idx,
+                    provider="h3_sv33",
+                    use_adjust_note=False,
+                    mode=self.mode,
+                    story_lock=self.story_locks[task.story_id],
+                    topai_key_ring=self.topai_keys,
+                    mgmuse_keys=self.mgmuse_keys,
+                    flowsmuse_keys=self.flowsmuse_keys,
+                    topai_models_cache=self._get_topai_models(),
+                    mgmuse_upload_cache=self.mgmuse_upload_cache,
+                    flowsmuse_upload_cache=self.flowsmuse_upload_cache,
+                    topai_upload_cache=self.topai_upload_cache,
+                    upload_cache_lock=self.upload_cache_lock,
+                    topai_worker_slot=worker_id - 1,
+                )
+            except Exception as exc:
+                res = {"status": "infra_error", "provider": "h3_sv33", "error": str(exc)}
+            finally:
+                with self.cv:
+                    self.in_flight -= 1
+                    self.h3_active -= 1
+                    self.cv.notify_all()
+
+            if str(res.get("status") or "") == "done":
+                self._mark_clip_terminal(task, succeeded=True, provider="h3_sv33")
+            elif task.infra_retries < 2:
+                task.infra_retries += 1
+                task.errors.append(f"h3_sv33[try{task.infra_retries}]: {str(res.get('error') or '')[:140]}")
+                time.sleep(5.0)
+                with self.cv:
+                    self.h3_q.append(task)
+                    self.cv.notify_all()
+            else:
+                task.errors.append(f"h3_sv33: {str(res.get('error') or '')[:140]}")
+                self._mark_clip_terminal(task, succeeded=False, provider="h3_sv33", err_msg=" | ".join(task.errors))
 
     def _handle_result(self, task: ClipTask, provider: str, res: dict[str, Any]) -> None:
         status = str(res.get("status") or "infra_error")
@@ -544,6 +718,16 @@ class GlobalVideoPool:
                     status_override="stopped_policy_no_soften",
                 )
                 return
+            if self._try_soften_frame0_image(task):
+                return
+            if self.h3_emergency_fallback and self.h3_workers > 0 and not task.is_h3_priority:
+                task.is_h3_priority = True
+                task.infra_retries = 0
+                _log(f"[VideoPool] Final Emergency H3 SV33 Rescue: {task.story_id} #{task.idx} after Muse + prompt/image soften exhausted.")
+                with self.cv:
+                    self.h3_q.append(task)
+                    self.cv.notify_all()
+                return
             self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
             return
 
@@ -606,6 +790,16 @@ class GlobalVideoPool:
                     self.cv.notify_all()
                 return
 
+            if self._try_soften_frame0_image(task):
+                return
+            if self.h3_emergency_fallback and self.h3_workers > 0 and not task.is_h3_priority:
+                task.is_h3_priority = True
+                task.infra_retries = 0
+                _log(f"[VideoPool] Final Emergency H3 SV33 Rescue: {task.story_id} #{task.idx} after Muse + prompt/image soften exhausted.")
+                with self.cv:
+                    self.h3_q.append(task)
+                    self.cv.notify_all()
+                return
             self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
             return
 
@@ -614,6 +808,16 @@ class GlobalVideoPool:
             if _enqueue_cheap_locked(task, pref="mgmuse"):
                 self.cv.notify_all()
                 return
+        if self._try_soften_frame0_image(task):
+            return
+        if self.h3_emergency_fallback and self.h3_workers > 0 and not task.is_h3_priority:
+            task.is_h3_priority = True
+            task.infra_retries = 0
+            _log(f"[VideoPool] Final Emergency H3 SV33 Rescue: {task.story_id} #{task.idx} after Muse + prompt/image soften exhausted.")
+            with self.cv:
+                self.h3_q.append(task)
+                self.cv.notify_all()
+            return
         self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
 
     def _cheap_worker_loop(self, provider: str, worker_id: int) -> None:
@@ -627,7 +831,14 @@ class GlobalVideoPool:
             task: ClipTask | None = None
             with self.cv:
                 while True:
-                    if self.stop_event.is_set() and not retry_q and not self.main_q:
+                    if (
+                        self.stop_event.is_set()
+                        and self.in_flight == 0
+                        and not self.mgmuse_retry_q
+                        and not self.flowsmuse_retry_q
+                        and not self.main_q
+                        and not self.topai_q
+                    ):
                         return
                     if self._all_work_finished_locked():
                         return
@@ -693,7 +904,14 @@ class GlobalVideoPool:
             task: ClipTask | None = None
             with self.cv:
                 while True:
-                    if self.stop_event.is_set() and not self.topai_q and not self.main_q:
+                    if (
+                        self.stop_event.is_set()
+                        and self.in_flight == 0
+                        and not self.mgmuse_retry_q
+                        and not self.flowsmuse_retry_q
+                        and not self.main_q
+                        and not self.topai_q
+                    ):
                         return
                     if self._all_work_finished_locked():
                         return
@@ -874,12 +1092,18 @@ def _trigger_excel_sync(workers: int = 4) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if getattr(args, "export_base_dir", None):
+        os.environ["STORY_VIDEO_EXPORT_DIR"] = str(args.export_base_dir).strip()
     cfg = pm.load_config()
     runs_dir = pm.get_runs_dir(cfg)
     batch_cfg = cfg.get("batch", {})
     topai_cfg = cfg.get("topai", {})
 
-    count = max(1, int(args.count))
+    rows_list: list[int] = []
+    if getattr(args, "rows", None):
+        rows_list = [int(x.strip()) for x in str(args.rows).split(",") if x.strip().isdigit()]
+
+    count = len(rows_list) if rows_list else max(1, int(args.count))
     parallel = max(1, min(count, int(args.parallel or batch_cfg.get("content_parallel", 6))))
     mode = str(args.mode or topai_cfg.get("default_mode", "15s")).lower()
     buffer_stories = max(1, int(args.buffer if args.buffer is not None else batch_cfg.get("buffer_stories", 100)))
@@ -996,7 +1220,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if stop_event.is_set():
                     return {"slot": slot_idx, "skipped": True, "reason": "stopped_due_to_quota"}
 
-        claimed = _claim_next_story(force_new=force_new, claim_lock=claim_lock, claimed_ids=claimed_ids)
+        target_row = rows_list[slot_idx - 1] if (rows_list and slot_idx - 1 < len(rows_list)) else None
+        claimed = _claim_next_story(
+            force_new=(True if target_row is not None else force_new),
+            claim_lock=claim_lock,
+            claimed_ids=claimed_ids,
+            row_index=target_row,
+        )
         if not claimed.get("ok"):
             if buffer_sem is not None:
                 buffer_sem.release()
@@ -1132,6 +1362,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="Run N stories across decoupled Content Producer + Hybrid Global Video Pool")
     r.add_argument("--count", type=int, default=5, help="Total stories to create (default: 5)")
+    r.add_argument("--rows", default=None, help="Optional comma-separated Content AI row indices to run (e.g. '72,132,182')")
+    r.add_argument("--export-base-dir", default=None, help="Optional export base directory override (sets STORY_VIDEO_EXPORT_DIR)")
     r.add_argument("--parallel", type=int, default=None, help="Content Producer concurrency (default from config.json: 6)")
     r.add_argument("--buffer", type=int, default=None, help="Max stories buffered ahead of video pool (default: 100)")
     r.add_argument("--mgmuse-workers", type=int, default=None, help="MGMUSE priority workers (default: 12)")

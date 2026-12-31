@@ -774,9 +774,19 @@ def _start_from_sheet_locked(args: argparse.Namespace, cfg: dict[str, Any], runs
         print(json.dumps({"error": "No valid hook rows found in sheet."}))
         return 1
 
-    min_used = min(c["used_time"] for c in candidates)
-    lowest_pool = [c for c in candidates if c["used_time"] == min_used]
-    chosen = random.choice(lowest_pool)
+    target_row_idx = getattr(args, "row_index", None)
+    if target_row_idx is not None:
+        chosen_match = next((c for c in candidates if int(c["row_index"]) == int(target_row_idx)), None)
+        if chosen_match is None:
+            print(json.dumps({"error": f"Requested --row-index {target_row_idx} not found or skipped in sheet."}))
+            return 1
+        chosen = chosen_match
+        min_used = chosen["used_time"]
+        lowest_pool = [chosen]
+    else:
+        min_used = min(c["used_time"] for c in candidates)
+        lowest_pool = [c for c in candidates if c["used_time"] == min_used]
+        chosen = random.choice(lowest_pool)
     new_used_time = chosen["used_time"] + 1
 
     if args.dry_run:
@@ -2258,6 +2268,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--sheet-name", default=None)
     p_start.add_argument("--gid", default=None)
     p_start.add_argument("--force-new", action="store_true", help="Start a new story even if one Part-1 story is in_progress")
+    p_start.add_argument("--row-index", type=int, default=None, help="Optional specific Content AI sheet row index to claim")
     p_start.add_argument("--exclude-ids", default="", help="Comma-separated story_ids to skip when resuming in_progress stories")
     p_start.add_argument("--dry-run", action="store_true", help="Inspect random selection without mutating sheet or disk")
     p_start.add_argument("--compact", action="store_true", help="Print minimal single-line JSON to save agent tokens")

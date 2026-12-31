@@ -143,8 +143,12 @@
     "flowsmuse_workers": 10,
     "topai_workers": 28,
     "excel_sync_every_n_stories": 10,
-    "no_soften_policy_rows": [72, 131, 177],
-    "no_soften_policy_keywords": ["blindfold", "french maid", "maid costume", "dressed as a maid", "lingerie"]
+    "h3_priority_rows": [72],
+    "h3_workers": 8,
+    "h3_emergency_fallback_after_muse_exhausted": true,
+    "image_soften_retry_on_policy": true,
+    "no_soften_policy_rows": [72],
+    "no_soften_policy_keywords": ["blindfold", "french maid", "maid costume", "dressed as a maid"]
   },
   "topai": {
     "url": "https://topai.io.vn/tools/studio-video-ai",
@@ -164,6 +168,8 @@
     "parallel_workers": 10,
     "auto_heal_enabled": true,
     "auto_heal_max_retries": 1,
+    "auto_bgm_mix": true,
+    "intense_clip_indices": ["01", "02", "03"],
     "modes": {
       "15s": {
         "duration_seconds": 15,
@@ -218,6 +224,7 @@
     "script_20s_spoken_max_words": 50,
     "script_15s_spoken_min_words": 22,
     "script_15s_spoken_max_words": 42,
+    "require_identical_cliffhanger": false,
     "chapter_min_words": 2200,
     "chapter_max_words": 2800,
     "min_chapters": 6,

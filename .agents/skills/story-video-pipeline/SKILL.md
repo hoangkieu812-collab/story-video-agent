@@ -14,12 +14,15 @@ Single source of truth: [config.json](./config.json) (secrets in gitignored `con
 Run all scripts with `.venv\Scripts\python.exe`. **Never read long generated `.txt` files** (`hook.txt`, `full_story.txt`) into agent context unless debugging a failure; read only `--compact` stdout, `runs/story_pipeline/batch_latest.json`, or `DATA/check.txt`.
 
 ## On-Demand References (Load ONLY When Editing Rules or Running QA)
+- **MASTER KNOWLEDGE BACKBONE (Read FIRST before tagging new hooks or changing rules):** [HOOK_PLAYBOOK_AND_BUG_LEDGER.md](./references/HOOK_PLAYBOOK_AND_BUG_LEDGER.md)
 - Hook & Novel rules: [prompt_story_and_hook.md](./references/prompt_story_and_hook.md)
 - 15s Video Scripts rules: [prompt_video_15s.md](./references/prompt_video_15s.md)
 - Per-tag rules (`DOOR_REVEAL`, `COVERT_PA2`, `COVERT_PA1`, etc.): [hook_tag_rules.json](./references/hook_tag_rules.json) + `references/custom_hooks/row_*.md`
 - 30-Pattern Post-Batch QA checklist: [qa_checklist.md](./references/qa_checklist.md)
 
 ## Core Scripts
+- `hook_classifier.py` — **Automated Hook Classifier, Risk Detector & Sheet Tag Auditor** (`classify` / `audit-sheet`)
+- `test_pipeline_backbone.py` — **Automated Pipeline Backbone & Validator Regression Test Suite**
 - `batch_runner.py` — **Decoupled 2-Pipeline Batch Orchestrator** (`run` + `drain-videos`)
 - `openai_content.py` — OpenAI-compatible API content generator (`run-part1`: Hook, 10 Scripts, parallel Frame-0 Images + Blueprint/Novel, Logic Audit, CMS Publish)
 - `image_gen.py` — TopAI `SV3` Frame-0 image generator + **A1 Vision Gate**

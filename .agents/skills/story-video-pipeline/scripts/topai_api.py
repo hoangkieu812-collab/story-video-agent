@@ -25,6 +25,7 @@ LOCAL_CONFIG_PATH = SKILL_DIR / "config.local.json"
 BASE_URL = "https://topai.io.vn/api"
 
 sys.path.insert(0, str(SCRIPT_DIR))
+import audio_bgm  # noqa: E402
 import flowsmuse_api  # noqa: E402
 import mgmuse_api  # noqa: E402
 import pipeline_manager as pm  # noqa: E402
@@ -225,7 +226,7 @@ def _quick_auto_heal_check(mp4_path: Path, target_dur: float = 15.0) -> str | No
         res_str = ""
         if mr:
             res_str = f"{mr.group(1)}x{mr.group(2)}"
-            if res_str not in ("720x1280", "1080x1920"):
+            if res_str not in ("720x1280", "1080x1920", "768x1344"):
                 return f"odd_resolution({res_str})"
         size_mb = mp4_path.stat().st_size / 1_000_000.0
         if res_str == "1080x1920" and size_mb < 10.0:
@@ -2320,9 +2321,37 @@ def execute_single_clip_task(
         quality_metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with story_lock:
+            cur_dir0, _, st_pre = _load_st()
+            hook_tags_pre = st_pre.get("hook_tags") or []
+            tags_u_pre = {str(t).strip().upper() for t in hook_tags_pre if str(t).strip()}
+            # Per-clip script-aware covert detection (supports hybrid hooks like Row 58 / #69
+            # where individual clips freely choose covert eavesdrop vs direct confrontation!)
+            script_anchor_pre = ""
+            try:
+                sp_pre = cur_dir0 / "scripts" / f"script_{idx}.txt"
+                if sp_pre.exists():
+                    s_txt_pre = sp_pre.read_text(encoding="utf-8", errors="ignore")
+                    m_sa_pre = re.search(r"SCENE ANCHOR:\s*(.*?)(?:\n\s*15-SECOND|\n\s*20-SECOND|\Z)", s_txt_pre, re.S | re.I)
+                    script_anchor_pre = (m_sa_pre.group(1) if m_sa_pre else s_txt_pre[:500]).lower()
+            except Exception:
+                script_anchor_pre = ""
+            is_script_covert = bool(
+                re.search(
+                    r"\b(?:back-of-head|silhouette|telephoto\s+voyeur|hiding\s+behind|eavesdrop\w*|hidden\s+observer)\b",
+                    script_anchor_pre,
+                )
+            )
+            is_covert_clip = bool(tags_u_pre & {"COVERT_PA1", "COVERT_PA2"}) or is_script_covert
+            intense_ids_cfg = {f"{int(x):02d}" for x in (topai_cfg.get("intense_clip_indices") or ["01", "02", "03"])}
+            is_intense_clip = (idx in intense_ids_cfg) and not is_covert_clip
+            eff_display_name = (
+                f"{display_name}_intense"
+                if (is_intense_clip and "_intense" not in display_name)
+                else display_name
+            )
             for att_mv in range(2):
                 cur_dir, cur_sp, st_cur = _load_st()
-                final_vid = resolve_video_output_path(st_cur, cur_dir, idx, display_name)
+                final_vid = resolve_video_output_path(st_cur, cur_dir, idx, eff_display_name)
                 final_vid.parent.mkdir(parents=True, exist_ok=True)
                 for old_m in final_vid.parent.glob(f"{idx}.*.mp4"):
                     if old_m != final_vid:
@@ -2334,13 +2363,29 @@ def execute_single_clip_task(
                     if att_mv == 1:
                         raise
                     time.sleep(0.4)
+            bgm_info = ""
+            if bool(topai_cfg.get("auto_bgm_mix", True)):
+                bgm_ok, bgm_msg = audio_bgm.mix_bgm_in_place(
+                    final_vid,
+                    hook_tags=hook_tags_pre,
+                    story_num=story_num,
+                    clip_idx=v_num,
+                    is_intense=is_intense_clip,
+                    is_covert_override=is_covert_clip,
+                    raw_backup_dir=cur_dir / "videos_raw",
+                )
+                bgm_info = bgm_msg if bgm_ok else f"bgm_skip:{bgm_msg}"
             dur_sec = get_mp4_duration_seconds(final_vid)
             st_cur.setdefault("videos", {})[idx] = "done"
             st_cur.setdefault("video_files", {})[idx] = final_vid.name
             if dur_sec is not None:
                 st_cur.setdefault("video_durations", {})[idx] = dur_sec
-            if quality_metrics:
-                st_cur.setdefault("video_quality", {})[idx] = quality_metrics
+            if quality_metrics is not None or bgm_info:
+                qm_save = dict(quality_metrics or {})
+                if bgm_info:
+                    qm_save["bgm"] = bgm_info
+                qm_save["intense"] = is_intense_clip
+                st_cur.setdefault("video_quality", {})[idx] = qm_save
             st_cur["active_model"] = label
             st_cur["video_mode"] = spec["mode"]
             if is_top:
@@ -2353,7 +2398,7 @@ def execute_single_clip_task(
             "story_id": story_id,
             "idx": idx,
             "path": str(final_vid),
-            "model_name": display_name,
+            "model_name": eff_display_name,
             "duration_sec": dur_sec,
             "quality_metrics": quality_metrics or {},
             **meta,
@@ -2380,6 +2425,67 @@ def execute_single_clip_task(
     stage_dir = runs_dir / "_video_stage" / story_id
     stage_dir.mkdir(parents=True, exist_ok=True)
     tmp_video = stage_dir / f"video_{idx}_{provider}_{int(time.time()*1000) % 100000}.tmp.mp4"
+
+    # === PROVIDER 0: MINIMAX H3 SV33 (Dedicated High-CTR Sensitive-Costume Priority, e.g. Row 72 / Hook #87) ===
+    if provider == "h3_sv33":
+        if not topai_key_ring:
+            return {"status": "provider_cooldown", "provider": "h3_sv33", "error": "No TopAI API key configured for H3 SV33"}
+        offset_h3 = (story_num + v_num) % len(topai_key_ring)
+        k_order_h3 = topai_key_ring[offset_h3:] + topai_key_ring[:offset_h3]
+        t_submit0 = time.monotonic()
+        h3_meta: dict[str, Any] | None = None
+        last_h3_exc: Exception | None = None
+        try:
+            for k in k_order_h3:
+                try:
+                    cache_key = (k[:16], str(img_path))
+                    img_url: str | None = None
+                    if topai_upload_cache is not None and upload_cache_lock is not None:
+                        with upload_cache_lock:
+                            img_url = topai_upload_cache.get(cache_key)
+                    if not img_url:
+                        img_url = upload_image(k, img_path, attempts=3)
+                        if topai_upload_cache is not None and upload_cache_lock is not None:
+                            with upload_cache_lock:
+                                topai_upload_cache[cache_key] = img_url
+                    payload = build_model_payload("minimax-h3-s8-720p", "sv33", prompt, image_url=img_url, duration=target_dur)
+                    h3_meta = create_and_poll(k, payload, tmp_video, poll_interval=10, max_wait=1500, queued_max_wait=480)
+                    break
+                except Exception as exc_h3:
+                    last_h3_exc = exc_h3
+                    if is_key_level_quota_error(str(exc_h3)):
+                        continue
+                    raise
+            if h3_meta is None:
+                raise last_h3_exc or RuntimeError("H3 SV33 generation failed")
+            elapsed_gen = round(time.monotonic() - t_submit0, 1)
+            if bool(topai_cfg.get("auto_heal_enabled", True)):
+                heal_err = _quick_auto_heal_check(tmp_video, float(target_dur))
+                if heal_err:
+                    tmp_video.unlink(missing_ok=True)
+                    _log_ev(f"H3 SV33 Auto-Heal ({heal_err}) → retry.")
+                    return {"status": "infra_error", "provider": "h3_sv33", "error": f"Auto-Heal: {heal_err}"}
+            q_info = {
+                "provider": "h3_sv33",
+                "server": "sv33",
+                "model": "minimax-h3-s8-720p",
+                "elapsed_sec": elapsed_gen,
+                "size_mb": round(tmp_video.stat().st_size / 1_000_000.0, 2) if tmp_video.exists() else None,
+            }
+            _append_quality_stat(runs_dir, {"story_id": story_id, "idx": idx, "status": "pass", **q_info})
+            return _save_done(
+                tmp_video,
+                "SV33 - MiniMax H3 S8",
+                "SV33 - MiniMax H3 S8 (minimax-h3-s8-720p · sv33)",
+                h3_meta,
+                is_top=True,
+                quality_metrics=q_info,
+            )
+        except Exception as exc:
+            tmp_video.unlink(missing_ok=True)
+            err_s = str(exc)
+            _log_ev(f"H3 SV33 (minimax-h3-s8-720p) lỗi: {err_s[:220]}")
+            return {"status": "infra_error", "provider": "h3_sv33", "error": err_s}
 
     # === PROVIDER 1A / 1B: MGMUSE & MUSEFLOWS (uniform muse2api-class flow) ===
     if provider in ("mgmuse", "flowsmuse"):

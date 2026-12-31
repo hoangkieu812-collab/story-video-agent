@@ -45,7 +45,7 @@
         "SHOULDER-TOUCH NEGATIVE SPACE: Position the target character slightly offset inside the frame with clear open space behind their back (well clear of walls and frame edges) so an off-screen hand can physically enter strictly from behind their back."
       ],
       "video_rules": [
-        "SHOULDER-TOUCH GEOMETRY & EYELINES (10.00-15.00s): An off-screen hand enters strictly from BEHIND the target's back/far shoulder (owner's body stays outside the frame). The target freezes with head and eyes locked rigidly FORWARD on their conversation partner (never glancing backward before asking who is behind them). Simultaneously, the partner's eyes snap PAST the target's shoulder toward the space behind the target in sudden shock while staying silent with mouth closed."
+        "SHOULDER-TOUCH FAR-SHOULDER & ANTI-CHOKING LOCK (10.00-15.00s): An off-screen hand enters slowly from the outer frame edge strictly BEHIND the target's back and rests lightly and flatly ONLY on the OUTER TOP DELTOID CAP of the target's FAR shoulder (the further shoulder angled away from the camera, leaving the near shoulder closest to the camera 100% untouched). ANTI-NECK-GRAB LOCK: Keep the hand/fingers strictly on the outer shoulder cap well clear of the neck, throat, and collarbone — NEVER grip, squeeze, wrap around, or place fingers near the back/side of the neck or throat (must NEVER resemble choking!). The target freezes rigidly in strict side-profile with head, chin, and eyes locked 100% FORWARD on their conversation partner (zero head turn, never glancing toward the hand or camera). Simultaneously, the partner's eyes snap horizontally PAST the target's shoulder toward the outer edge behind the target in sudden shock while staying silent with mouth closed."
       ]
     },
     "DOOR_REVEAL": {
@@ -80,10 +80,10 @@
     "PHONE_CALL": {
       "label": "Live phone call, speakerphone, or voicemail audio",
       "image_rules": [
-        "PHONE CALL READY POSITION: Place the black smartphone ALREADY held naturally at the caller's ear (or held cleanly in front of them for speakerphone) in Frame 0 so call audio begins seamlessly without raise-to-ear lag."
+        "HIGH-CTR CALL STAGING (NO LONE MAN IN EMPTY ROOM — exempt COVERT_PA1/COVERT_PA2 spying scenes where the female lead is on the phone while the observer silhouette hides in foreground): On non-covert hooks, NEVER stage a 15s clip with only ONE lone man standing alone in a quiet office or kitchen holding a phone to his ear. Instead, either (A) flip the camera to the visually richer/glamorous end of the call (e.g., glamorous female lead at a lively party/rooftop with 4-6 blurred guests, holding the shocking envelope/proof + black smartphone ALREADY held naturally at ear/speakerphone level at Frame 0), OR (B) stage the hook's explosive live face-to-face confrontation scene instead of a later solo phone call!"
       ],
       "video_rules": [
-        "REMOTE PHONE VOICE LOCK: Label every remote voice explicitly as '(Clear MALE/FEMALE voice through the phone)'. While remote phone/speakerphone audio plays, EVERY on-screen character keeps their mouth strictly closed and reacts silently by listening. If the caller speaks into a handset, ensure the phone is already at their ear before the first word."
+        "REMOTE PHONE VOICE & NO-SOLO-MAN-CALL LOCK: On non-covert hooks, NEVER write a 15s clip of one lone man talking into a phone in an empty room (use the glamorous/lively female-lead end of the call with concrete props/crowd, OR stage the hook's in-person confrontation scene). Whenever remote phone/speakerphone audio plays, label it explicitly as '(Clear MALE/FEMALE voice through the phone)', keep EVERY on-screen character's mouth strictly closed while listening, and ensure the phone is already held ready before the first word."
       ]
     },
     "CAR_SCENE": {
@@ -92,7 +92,7 @@
         "OPEN-AIR VEHICLE STAGING: Stage all speaking characters standing clearly OUTSIDE beside the parked vehicle (curb, driveway, beside an open car door) or through ONE open window on the camera side so faces, eyelines, and body proportions stay completely clear and natural (avoid squeezing 3 people seated behind closed night car windows)."
       ],
       "video_rules": [
-        "CAR-SIDE CONTINUITY: Keep characters grounded beside the parked car or open door with clear unobstructed sightlines and natural posture."
+        "CAR-SIDE SINGLE-LOCATION & NO-DRIVE-AWAY LOCK: Keep the entire 15s clip in ONE continuous outdoor location beside the parked vehicle (NEVER teleport/cut from outdoor driveway/car into an indoor kitchen or bedroom mid-clip!). NEVER command a character to open the car door, climb inside, close the door, and have the sedan drive away inside 15 seconds (breaks AI vehicle physics). Keep the car parked and characters grounded beside the car/open door/porch throughout all 15 seconds (e.g., rival/wife pauses or steps back beside the open door while the twist/call hits the husband right there on the porch/driveway)."
       ]
     },
     "CHILD_MINOR": {

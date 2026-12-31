@@ -1,0 +1,14 @@
+# Dedicated Custom Prompt — Row 89 / Sheet #104 (`Twin of Row 181 / #228`: "Two Lines. I Told You to Pull Out!" — Ultra-Quiet Male Whisper + Rack-Focus Lock)
+
+Twin hook of `row_181.md` (`#228`): locks 120–135mm telephoto night-kitchen eavesdrop (`00.00–09.50s`) + smooth rack-focus hold onto foreground husband with ultra-quiet breathy male whisper (`09.50–15.00s`, zero baritone projection, zero rack-focus back to wife).
+
+`openai_content.py` automatically loads these `video_rules` and `image_rules` whenever `row_index == 89` (or `sheet_number == 104`).
+
+```video_rules
+- [ROW_89_STATIC_COVERT_0_TO_95S] LOCKED TELEPHOTO EAVESDROP (`00.00–09.50s`): Camera and focal plane stay 100% frozen from `00.00s` to `09.50s` razor-sharp on the wife in strict 90-degree side profile speaking urgently into her black smartphone, while the hiding husband stays a 100% motionless dark heavily blurred pure back-of-head corner silhouette (`0%` face/jaw visible, hands out of view). Wife's gaze stays strictly sideways into the room — NEVER glancing toward the doorway or foreground.
+- [ROW_89_RACK_FOCUS_HOLD_AND_ULTRA_QUIET_WHISPER] RACK-FOCUS HOLD & ULTRA-QUIET BREATHY MALE WHISPER (`09.50–15.00s`): At `09.50s`, execute ONE smooth rack-focus onto the foreground husband turning slightly into a dim three-quarter side profile (empty-handed, hands out of view) and **KEEP FOCUS 100% LOCKED ON THE HUSBAND THROUGH `15.00s` (STRICTLY NEVER RACK-FOCUS BACK TO THE WIFE!)**. His lips barely part in an **ultra-quiet, barely audible breathy whisper** under his breath so his wife inside cannot hear: format voice tag strictly as **`(Ultra-quiet, barely audible, breathy low-volume MALE whisper under his breath — 50% lower volume than normal speech, hushed soft voice, ZERO full-voice baritone projection, ZERO telephone filter; wife completely unaware and silent, mouth closed)`**. Never mention `"aloud"`, `"Close-mic"`, or `"phone"` in Beat 4. Finish cleanly by `14.0–14.3s` into silent dread.
+```
+
+```image_rules
+- [ROW_89_TELEPHOTO_COVERT_ALL_10] ALL 10 VARIANTS (`"01"`..`"10"`) USE 120–135mm f/1.8 TELEPHOTO COVERT FRAMING: Tuck the hiding husband strictly into ONLY 14–18% of a lower foreground corner behind dark kitchen wall/doorframe cover as a dark, heavily blurred pure back-of-head and one-shoulder silhouette (`0%` face, cheek, ear profile, jaw, or mouth visible; hands completely out of view). Frame the wife (strikingly beautiful 23-year-old European woman, slim hourglass model figure, 1.72m tall, glamorous tasteful PG-13 short outfit from pool) razor-sharp at 28–36% height in the dimly lit night kitchen, torso and face rotated 85–100 degrees SIDEWAYS in true side profile facing left or right toward the counter/wall with a matte-black smartphone already held at her ear, mouth strictly closed (NEVER front-facing toward doorway or camera). Vary 10 distinct night-kitchen covert angles across `"01"`..`"10"`.
+```
