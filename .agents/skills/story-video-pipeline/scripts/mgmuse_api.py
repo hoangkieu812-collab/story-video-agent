@@ -24,7 +24,7 @@ import pipeline_manager as pm  # noqa: E402
 
 DEFAULT_BASE_URL = "https://mgmuse.site/v1"
 _UPLOAD_SEM_LOCK = threading.Lock()
-_UPLOAD_SEMAPHORES: dict[int, threading.Semaphore] = {}
+_UPLOAD_SEMAPHORES: dict[tuple[str, int], threading.Semaphore] = {}
 _LIVE_SLOT_LOCK = threading.Lock()
 _LIVE_SLOT_INPROC: set[tuple[str, int]] = set()
 
@@ -213,19 +213,25 @@ def compress_to_jpeg_bytes(img_path: Path, quality: int = 90) -> tuple[bytes, st
         return buf.getvalue(), f"{img_path.stem}.jpg"
 
 
-def _get_upload_semaphore(concurrency: int) -> threading.Semaphore:
+def _get_upload_semaphore(concurrency: int, namespace: str = "mgmuse") -> threading.Semaphore:
     conc = max(1, int(concurrency))
+    key = (namespace, conc)
     with _UPLOAD_SEM_LOCK:
-        if conc not in _UPLOAD_SEMAPHORES:
-            _UPLOAD_SEMAPHORES[conc] = threading.Semaphore(conc)
-        return _UPLOAD_SEMAPHORES[conc]
+        if key not in _UPLOAD_SEMAPHORES:
+            _UPLOAD_SEMAPHORES[key] = threading.Semaphore(conc)
+        return _UPLOAD_SEMAPHORES[key]
 
 
 @contextlib.contextmanager
-def _upload_slot_guard(lock_dir: Path | None, concurrency: int, slot_hint: int = 0) -> Iterator[None]:
+def _upload_slot_guard(
+    lock_dir: Path | None,
+    concurrency: int,
+    slot_hint: int = 0,
+    namespace: str = "mgmuse",
+) -> Iterator[None]:
     """Limit concurrent uploads both in-process (Semaphore) and across batch worker processes (slot lock)."""
     conc = max(1, int(concurrency))
-    sem = _get_upload_semaphore(conc)
+    sem = _get_upload_semaphore(conc, namespace=namespace)
     with sem:
         if lock_dir is None or sys.platform != "win32":
             yield
@@ -234,7 +240,7 @@ def _upload_slot_guard(lock_dir: Path | None, concurrency: int, slot_hint: int =
 
         lock_dir.mkdir(parents=True, exist_ok=True)
         slot = abs(int(slot_hint)) % conc
-        lock_file = lock_dir / f".mgmuse_upload_slot_{slot}.lock"
+        lock_file = lock_dir / f".{namespace}_upload_slot_{slot}.lock"
         fh = lock_file.open("a+b")
         locked = False
         try:

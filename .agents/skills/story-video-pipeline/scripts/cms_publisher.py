@@ -323,7 +323,7 @@ def _extract_chapter1_link(page: Any, title: str | None = None, ch1_heading: str
 
 
 @contextmanager
-def _cms_publish_lock(runs_dir: Path, timeout_sec: float = 300.0) -> Iterator[None]:
+def _cms_publish_lock(runs_dir: Path, timeout_sec: float = 1200.0) -> Iterator[None]:
     """Serialize Playwright CMS publishing across parallel batch slots to prevent browser storms and row collisions."""
     runs_dir.mkdir(parents=True, exist_ok=True)
     lock_path = runs_dir / ".cms_publish.lock"
@@ -338,14 +338,13 @@ def _cms_publish_lock(runs_dir: Path, timeout_sec: float = 300.0) -> Iterator[No
             break
         except FileExistsError:
             try:
-                if time.time() - lock_path.stat().st_mtime > 300.0:
+                if time.time() - lock_path.stat().st_mtime > 240.0:
                     lock_path.unlink(missing_ok=True)
                     continue
             except OSError:
                 pass
             if time.monotonic() > deadline:
-                lock_path.unlink(missing_ok=True)
-                continue
+                raise TimeoutError(f"Timed out waiting for CMS publish lock after {timeout_sec}s: {lock_path}")
             time.sleep(0.5)
     try:
         yield

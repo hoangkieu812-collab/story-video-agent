@@ -169,9 +169,10 @@ class GlobalVideoPool:
         self.h3_workers = max(0, int(cfg.get("batch", {}).get("h3_workers", 8))) if self.topai_keys else 0
         self.h3_emergency_fallback = bool(cfg.get("batch", {}).get("h3_emergency_fallback_after_muse_exhausted", True))
         self.image_soften_retry_enabled = bool(cfg.get("batch", {}).get("image_soften_retry_on_policy", True))
-        # Even in economy mode (topai_workers=0), keep 2 fallback-only threads to rescue cheap-tier failures
+        # Even in economy mode (topai_workers=0), keep fallback-only threads to rescue cheap-tier failures
+        fallback_only_cfg = max(2, int(cfg.get("batch", {}).get("topai_fallback_only_workers", 6)))
         self.topai_fallback_only_workers = (
-            2 if (self.topai_overflow_workers == 0 and self.topai_keys and (self.mgmuse_workers + self.flowsmuse_workers) > 0) else 0
+            fallback_only_cfg if (self.topai_overflow_workers == 0 and self.topai_keys and (self.mgmuse_workers + self.flowsmuse_workers) > 0) else 0
         )
         if self.mgmuse_workers == 0 and self.flowsmuse_workers == 0 and self.topai_overflow_workers == 0 and self.topai_keys:
             self.topai_overflow_workers = 8
@@ -193,6 +194,16 @@ class GlobalVideoPool:
         self.topai_active = 0
         self.h3_active = 0
         self.producer_done = False
+
+        # Adaptive concurrency caps (AIMD) to prevent 429 / concurrency-limit bursts cascading into TopAI
+        self.flowsmuse_effective_cap = self.flowsmuse_workers
+        self.flowsmuse_cap_floor = min(10, self.flowsmuse_workers)
+        self.flowsmuse_throttle_until = 0.0
+        self.flowsmuse_ok_streak = 0
+        self.mgmuse_effective_cap = self.mgmuse_workers
+        self.mgmuse_cap_floor = min(4, self.mgmuse_workers)
+        self.mgmuse_throttle_until = 0.0
+        self.mgmuse_ok_streak = 0
 
         self.story_locks: dict[str, threading.Lock] = {}
         self.story_remaining: dict[str, int] = {}
@@ -380,6 +391,8 @@ class GlobalVideoPool:
                 **self.stats,
                 "mgmuse_active": self.mgmuse_active,
                 "flowsmuse_active": self.flowsmuse_active,
+                "mgmuse_effective_cap": self.mgmuse_effective_cap,
+                "flowsmuse_effective_cap": self.flowsmuse_effective_cap,
                 "topai_active": self.topai_active,
                 "queue_main": len(self.main_q),
                 "queue_mgmuse_retry": len(self.mgmuse_retry_q),
@@ -609,6 +622,20 @@ class GlobalVideoPool:
         status = str(res.get("status") or "infra_error")
         err = str(res.get("error") or "")
         if status == "done":
+            if provider in ("mgmuse", "flowsmuse"):
+                with self.cv:
+                    if provider == "flowsmuse":
+                        self.flowsmuse_ok_streak += 1
+                        if self.flowsmuse_ok_streak >= 5 and self.flowsmuse_effective_cap < self.flowsmuse_workers:
+                            self.flowsmuse_effective_cap += 1
+                            self.flowsmuse_ok_streak = 0
+                            self.cv.notify_all()
+                    else:
+                        self.mgmuse_ok_streak += 1
+                        if self.mgmuse_ok_streak >= 5 and self.mgmuse_effective_cap < self.mgmuse_workers:
+                            self.mgmuse_effective_cap += 1
+                            self.mgmuse_ok_streak = 0
+                            self.cv.notify_all()
             self._mark_clip_terminal(task, succeeded=True, provider=provider)
             return
 
@@ -647,6 +674,31 @@ class GlobalVideoPool:
                     else:
                         self.main_q.append(task)
                     self.cv.notify_all()
+                return
+
+            if status == "rate_limited":
+                prov_name = "MuseFlows" if is_fm else "MGMUSE"
+                with self.cv:
+                    self.main_q.append(task)
+                    if is_fm:
+                        old_cap = self.flowsmuse_effective_cap
+                        drop = max(2, int(old_cap * 0.2))
+                        new_cap = max(self.flowsmuse_cap_floor, old_cap - drop)
+                        self.flowsmuse_effective_cap = new_cap
+                        self.flowsmuse_ok_streak = 0
+                        self.flowsmuse_throttle_until = max(self.flowsmuse_throttle_until, time.monotonic() + 12.0)
+                    else:
+                        old_cap = self.mgmuse_effective_cap
+                        drop = max(2, int(old_cap * 0.2))
+                        new_cap = max(self.mgmuse_cap_floor, old_cap - drop)
+                        self.mgmuse_effective_cap = new_cap
+                        self.mgmuse_ok_streak = 0
+                        self.mgmuse_throttle_until = max(self.mgmuse_throttle_until, time.monotonic() + 12.0)
+                    self.cv.notify_all()
+                _log(
+                    f"[VideoPool] {prov_name} rate-limited -> adaptive cap {old_cap}->{new_cap}, "
+                    f"pause 12s (re-queued {task.story_id} #{task.idx})"
+                )
                 return
 
             if is_fm:
@@ -844,6 +896,16 @@ class GlobalVideoPool:
                         return
                     if is_cd():
                         self.cv.wait(timeout=15.0)
+                        continue
+                    now_m = time.monotonic()
+                    throttle_until = self.flowsmuse_throttle_until if is_fm else self.mgmuse_throttle_until
+                    if now_m < throttle_until:
+                        self.cv.wait(timeout=min(5.0, throttle_until - now_m))
+                        continue
+                    active_now = self.flowsmuse_active if is_fm else self.mgmuse_active
+                    eff_cap = self.flowsmuse_effective_cap if is_fm else self.mgmuse_effective_cap
+                    if active_now >= eff_cap:
+                        self.cv.wait(timeout=2.0)
                         continue
                     if retry_q:
                         task = retry_q.popleft()

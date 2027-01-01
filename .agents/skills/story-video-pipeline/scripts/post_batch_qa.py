@@ -159,6 +159,17 @@ def _expected_gender(speaker: str) -> str | None:
     return None
 
 
+def _run_ffmpeg_retry(cmd: list[str], *, timeout: int = 60, retries: int = 2) -> subprocess.CompletedProcess[bytes] | None:
+    """Run an ffmpeg subprocess with retry on TimeoutExpired; return None if all attempts time out."""
+    for attempt in range(max(1, retries)):
+        try:
+            return subprocess.run(cmd, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if attempt + 1 >= max(1, retries):
+                return None
+    return None
+
+
 def _probe_mp4(mp4: pathlib.Path, *, check_cuts: bool) -> dict[str, Any]:
     out: dict[str, Any] = {
         "file": mp4.name,
@@ -177,72 +188,79 @@ def _probe_mp4(mp4: pathlib.Path, *, check_cuts: bool) -> dict[str, Any]:
         "hard_cut": False,
         "chaotic_cuts": False,
         "frame0_reset_loop": False,
+        "probe_timeout": False,
     }
-    proc = subprocess.run(
+    proc = _run_ffmpeg_retry(
         [FFMPEG, "-hide_banner", "-i", str(mp4), "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
-        capture_output=True,
-        timeout=30,
+        timeout=60,
+        retries=2,
     )
-    stderr = proc.stderr.decode("utf-8", errors="ignore")
-    md = DUR_RE.search(stderr)
-    if md:
-        out["duration"] = round(int(md.group(1)) * 3600 + int(md.group(2)) * 60 + float(md.group(3)), 2)
-    mr = RES_RE.search(stderr)
-    if mr:
-        out["resolution"] = f"{mr.group(1)}x{mr.group(2)}"
+    if proc is None:
+        out["probe_timeout"] = True
+    else:
+        stderr = proc.stderr.decode("utf-8", errors="ignore")
+        md = DUR_RE.search(stderr)
+        if md:
+            out["duration"] = round(int(md.group(1)) * 3600 + int(md.group(2)) * 60 + float(md.group(3)), 2)
+        mr = RES_RE.search(stderr)
+        if mr:
+            out["resolution"] = f"{mr.group(1)}x{mr.group(2)}"
 
-    if out["resolution"] == "1080x1920" and out["size_mb"] < 14.0:
-        out["low_bitrate"] = True
-    elif out["resolution"] == "720x1280" and out["size_mb"] < 4.5:
-        out["low_bitrate"] = True
+        if out["resolution"] == "1080x1920" and out["size_mb"] < 14.0:
+            out["low_bitrate"] = True
+        elif out["resolution"] == "720x1280" and out["size_mb"] < 4.5:
+            out["low_bitrate"] = True
 
-    pcm = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-    if pcm.size >= 16000:
-        out["audio_ok"] = True
-        win = 800
-        blocks = pcm[: (pcm.size // win) * win].reshape(-1, win)
-        rms = np.sqrt(np.mean(blocks ** 2, axis=1)) + 1e-9
-        active_thresh = float(np.percentile(rms, 80))
-        active_mask = rms >= max(active_thresh * 0.25, 0.008)
-        active_rms = float(np.median(rms[active_mask])) if np.any(active_mask) else float(np.median(rms))
-        tail_ratio = float(np.max(rms[-4:])) / (active_rms + 1e-9)
-        quiet_floor = max(0.22 * active_rms, 0.008)
-        trailing_quiet = 0
-        for v in reversed(rms):
-            if v < quiet_floor:
-                trailing_quiet += 1
-            else:
-                break
-        if active_rms > 0.012 and tail_ratio >= 0.45 and trailing_quiet * 0.05 <= 0.10:
-            out["tail_cut"] = True
-        out["f0_early"], out["f0_early_n"] = _median_f0(pcm, 0.5, 9.5)
-        out["f0_late"], out["f0_late_n"] = _median_f0(pcm, 9.5, 14.8)
+        pcm = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        if pcm.size >= 16000:
+            out["audio_ok"] = True
+            win = 800
+            blocks = pcm[: (pcm.size // win) * win].reshape(-1, win)
+            rms = np.sqrt(np.mean(blocks ** 2, axis=1)) + 1e-9
+            active_thresh = float(np.percentile(rms, 80))
+            active_mask = rms >= max(active_thresh * 0.25, 0.008)
+            active_rms = float(np.median(rms[active_mask])) if np.any(active_mask) else float(np.median(rms))
+            tail_ratio = float(np.max(rms[-4:])) / (active_rms + 1e-9)
+            quiet_floor = max(0.22 * active_rms, 0.008)
+            trailing_quiet = 0
+            for v in reversed(rms):
+                if v < quiet_floor:
+                    trailing_quiet += 1
+                else:
+                    break
+            if active_rms > 0.012 and tail_ratio >= 0.45 and trailing_quiet * 0.05 <= 0.10:
+                out["tail_cut"] = True
+            out["f0_early"], out["f0_early_n"] = _median_f0(pcm, 0.5, 9.5)
+            out["f0_late"], out["f0_late_n"] = _median_f0(pcm, 9.5, 14.8)
 
     if check_cuts:
-        vp = subprocess.run(
+        vp = _run_ffmpeg_retry(
             [FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(mp4),
              "-vf", "fps=2,scale=96:170,format=gray", "-f", "rawvideo", "pipe:1"],
-            capture_output=True,
-            timeout=30,
+            timeout=60,
+            retries=2,
         )
-        fsize = 96 * 170
-        nf = len(vp.stdout) // fsize
-        if nf >= 10:
-            frames = np.frombuffer(vp.stdout[: nf * fsize], dtype=np.uint8).reshape(nf, 170, 96).astype(np.float32)
-            diffs = np.mean(np.abs(frames[1:] - frames[:-1]), axis=(1, 2))
-            max_d = float(np.max(diffs))
-            med_d = float(np.median(diffs)) + 1e-6
-            big_jumps = int(np.sum(diffs >= 45.0))
-            out["max_diff"] = round(max_d, 1)
-            out["med_diff"] = round(med_d, 1)
-            out["hard_cut"] = max_d >= 50.0 and max_d >= 3.5 * med_d
-            out["chaotic_cuts"] = (med_d >= 32.0) or (big_jumps >= 3)
-            if nf >= 22:
-                d_f0 = np.mean(np.abs(frames - frames[0]), axis=(1, 2))
-                mid_peak = float(np.max(d_f0[6:20]))
-                late_min = float(np.min(d_f0[18:]))
-                if mid_peak >= 45.0 and late_min <= 22.0:
-                    out["frame0_reset_loop"] = True
+        if vp is None:
+            out["probe_timeout"] = True
+        else:
+            fsize = 96 * 170
+            nf = len(vp.stdout) // fsize
+            if nf >= 10:
+                frames = np.frombuffer(vp.stdout[: nf * fsize], dtype=np.uint8).reshape(nf, 170, 96).astype(np.float32)
+                diffs = np.mean(np.abs(frames[1:] - frames[:-1]), axis=(1, 2))
+                max_d = float(np.max(diffs))
+                med_d = float(np.median(diffs)) + 1e-6
+                big_jumps = int(np.sum(diffs >= 45.0))
+                out["max_diff"] = round(max_d, 1)
+                out["med_diff"] = round(med_d, 1)
+                out["hard_cut"] = max_d >= 50.0 and max_d >= 3.5 * med_d
+                out["chaotic_cuts"] = (med_d >= 32.0) or (big_jumps >= 3)
+                if nf >= 22:
+                    d_f0 = np.mean(np.abs(frames - frames[0]), axis=(1, 2))
+                    mid_peak = float(np.max(d_f0[6:20]))
+                    late_min = float(np.min(d_f0[18:]))
+                    if mid_peak >= 45.0 and late_min <= 22.0:
+                        out["frame0_reset_loop"] = True
     return out
 
 

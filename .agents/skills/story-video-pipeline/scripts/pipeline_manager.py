@@ -329,7 +329,7 @@ def atomic_replace(tmp_path: Path, target_path: Path, retries: int = 25) -> None
 
 
 @contextlib.contextmanager
-def manifest_lock(runs_dir: Path, timeout_sec: float = 60.0) -> Iterator[None]:
+def manifest_lock(runs_dir: Path, timeout_sec: float = 180.0) -> Iterator[None]:
     """Acquire an inter-thread + inter-process exclusive lock on manifest.lock inside runs_dir."""
     runs_dir.mkdir(parents=True, exist_ok=True)
     lock_path = runs_dir / "manifest.lock"

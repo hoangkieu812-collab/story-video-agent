@@ -165,7 +165,7 @@ def upload_image_jpeg(
 
     for attempt in range(attempts):
         try:
-            with mgmuse_api._upload_slot_guard(lock_dir, upload_concurrency, slot_hint=slot_hint + attempt):
+            with mgmuse_api._upload_slot_guard(lock_dir, upload_concurrency, slot_hint=slot_hint + attempt, namespace="flowsmuse"):
                 r = requests.post(
                     f"{origin}/api/public/assets",
                     headers=_headers(api_key),

@@ -2631,6 +2631,11 @@ def execute_single_clip_task(
                 return {"status": "provider_cooldown", "provider": provider, "error": err_s}
             if prov_mod.is_content_policy_error(err_s) or is_prompt_or_image_rejection(err_s):
                 return {"status": "policy_error", "provider": provider, "error": err_s}
+            if (is_fm and prov_mod.is_concurrent_limit_error(err_s)) or (
+                not is_fm
+                and any(tok in err_s.lower() for tok in ("http 429", "rate limit", "concurrent", "luồng", "quá nhiều yêu cầu"))
+            ):
+                return {"status": "rate_limited", "provider": provider, "error": err_s}
             return {"status": "infra_error", "provider": provider, "error": err_s}
 
     # === PROVIDER 2: TOPAI (weighted SV59/SV58/SV58HD primary load-balancing; SV62 K1 HD emergency only) ===
