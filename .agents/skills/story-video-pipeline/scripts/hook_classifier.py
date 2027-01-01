@@ -84,6 +84,42 @@ def _has_living_child_in_scene(text: str) -> bool:
     return False
 
 
+_CAUGHT_IN_BED_RE_1 = re.compile(
+    r"\b(?:found|caught|walked\s+in\s+on|discovered|saw|burst\s+in\s+on)\s+"
+    r"(?:me|my\s+wife|her|my\s+husband|him|us|them)\s+"
+    r"(?:(?:lying|naked|half[- ]naked|tangled|wrapped|asleep|sleeping)\s+)?"
+    r"(?:in\s+bed|under\s+the\s+sheets?|between\s+the\s+sheets?)\s+with\s+"
+    r"(?:another\s+(?:man|woman)|a\s+stranger|my\s+\w+|his\s+\w+|her\s+\w+|him|her)\b",
+    re.IGNORECASE,
+)
+_CAUGHT_IN_BED_RE_2 = re.compile(
+    r"\b(?:lying|naked|half[- ]naked|tangled)\s+in\s+bed\s+with\s+another\s+(?:man|woman)\b",
+    re.IGNORECASE,
+)
+_BED_SHEET_PROMPT_RE = re.compile(
+    r"(?:\bunder\s+(?:a|the)\s+sheets?|\bbeneath\s+(?:a|the)\s+sheets?|\bin\s+bed\b)",
+    re.IGNORECASE,
+)
+_BARE_SHOULDERS_PROMPT_RE = re.compile(
+    r"(?:\bbare\s+shoulders?\b|\bshirtless\b|\bnaked\s+shoulders?\b)",
+    re.IGNORECASE,
+)
+
+
+def is_caught_in_bed_affair_hook(text: str) -> bool:
+    """Return True ONLY for physical caught-in-bed affair scenes (excludes figurative 'sleeping with')."""
+    if not text:
+        return False
+    return bool(_CAUGHT_IN_BED_RE_1.search(text) or _CAUGHT_IN_BED_RE_2.search(text))
+
+
+def is_bed_bare_shoulders_image_prompt(text: str) -> bool:
+    """Return True when a Frame-0 image prompt depicts people in bed / under sheets with bare shoulders."""
+    if not text:
+        return False
+    return bool(_BED_SHEET_PROMPT_RE.search(text) and _BARE_SHOULDERS_PROMPT_RE.search(text))
+
+
 def _has_living_senior_in_scene(text: str) -> bool:
     """Detect living elderly/senior (55+) physically present (avoid job titles 'senior director' & deceased)."""
     stripped = re.sub(
@@ -276,6 +312,11 @@ def classify_hook(
         archetypes.append("9. High-CTR Policy-Sensitive (H3 SV33)")
         custom_hook_notes.append("Route directly to MiniMax H3 SV33 (`h3_priority_rows` + `no_soften_policy_rows`); do NOT sterilize costume.")
 
+    if is_caught_in_bed_affair_hook(full):
+        risks.append("RISK_CAUGHT_IN_BED_H3")
+        archetypes.append("9. High-CTR Policy-Sensitive (H3 SV33)")
+        custom_hook_notes.append("Route directly to MiniMax H3 SV33 (`h3_priority_rows` + `no_soften_policy_rows`) with 25–30 spoken words lock.")
+
     if re.search(r"\b(?:shoved\s+(?:my\s+husband|him|me)\s+to\s+the\s+(?:ground|floor)|lay\s+sprawled|knocked\s+(?:him|me)\s+(?:down|flat)|fell\s+to\s+the\s+(?:ground|floor))\b", full_low):
         risks.append("RISK_KNOCKED_DOWN_FLOOR")
         archetypes.append("8. Physical Fall / Shove / Injury")
@@ -366,7 +407,7 @@ def classify_hook(
         custom_file = f"custom_hooks/hook_{sheet_number}.md"
 
     needs_custom = bool(
-        {"RISK_SHOULDER_TOUCH_GEOMETRY", "RISK_HIGH_CTR_COSTUME_H3", "RISK_ROLLING_CHAIR_FALL"} & set(risks)
+        {"RISK_SHOULDER_TOUCH_GEOMETRY", "RISK_HIGH_CTR_COSTUME_H3", "RISK_CAUGHT_IN_BED_H3", "RISK_ROLLING_CHAIR_FALL"} & set(risks)
     ) and not custom_file
 
     return {

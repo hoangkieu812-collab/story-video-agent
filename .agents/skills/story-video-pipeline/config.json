@@ -43,7 +43,7 @@
     "audit_model": "gpt-6.3-astra",
     "audit_reasoning_effort": "high",
     "novel_target_chapters": 8,
-    "novel_chapter_target_words": 2500,
+    "novel_chapter_target_words": 2150,
     "rewrite_on_validation_error": true,
     "image_model": "gpt-image-2.6-sunburst",
     "image_size": "1024x1536",
@@ -114,7 +114,9 @@
     "upload_concurrency": 3,
     "max_concurrent_budget": 12,
     "overflow_to_topai": true,
-    "retry_mgmuse_after_prompt_adjust": true,
+    "retry_mgmuse_after_prompt_adjust": false,
+    "allow_fallback_retry": false,
+    "auto_disable_on_exhausted": true,
     "frame0_fidelity_gate_enabled": true,
     "generation_max_wait_seconds": 1500,
     "queued_max_wait_seconds": 480,
@@ -134,7 +136,9 @@
     "frame0_fidelity_gate_enabled": true,
     "generation_max_wait_seconds": 1500,
     "queued_max_wait_seconds": 480,
-    "cooldown_seconds": 600
+    "cooldown_seconds": 600,
+    "recovery_poll_interval_seconds": 60,
+    "min_credits_required": 10
   },
   "batch": {
     "content_parallel": 32,
@@ -144,11 +148,14 @@
     "topai_workers": 0,
     "topai_fallback_only_workers": 6,
     "excel_sync_every_n_stories": 10,
-    "h3_priority_rows": [72],
+    "h3_priority_rows": [72, 132],
+    "h3_priority_bed_affair_auto": true,
     "h3_workers": 8,
     "h3_emergency_fallback_after_muse_exhausted": true,
-    "image_soften_retry_on_policy": true,
-    "no_soften_policy_rows": [72],
+    "image_soften_retry_on_policy": false,
+    "strict_flowsmuse_first_attempt": true,
+    "mgmuse_auto_disable_on_exhausted": true,
+    "no_soften_policy_rows": [72, 132],
     "no_soften_policy_keywords": ["blindfold", "french maid", "maid costume", "dressed as a maid"]
   },
   "topai": {
@@ -171,37 +178,27 @@
     "auto_heal_max_retries": 1,
     "auto_bgm_mix": true,
     "intense_clip_indices": ["01", "02", "03"],
+    "row_intense_clip_indices": {
+      "120": ["01", "02", "03", "06", "07", "08", "09", "10"]
+    },
     "modes": {
       "15s": {
         "duration_seconds": 15,
-        "cross_model_fallback_before_prompt_adjust": true,
-        "load_balance_primary_tiers": 3,
+        "cross_model_fallback_before_prompt_adjust": false,
+        "load_balance_primary_tiers": 1,
         "model_chain": [
           {
             "model": "muse-video-8",
             "server": "sv59",
             "label": "SV59 - Muse Video 2",
-            "weight": 45,
-            "frame0_gate": true
-          },
-          {
-            "model": "muse-video-7",
-            "server": "sv58",
-            "label": "SV58 - Muse Video 2",
-            "weight": 30,
-            "frame0_gate": true
-          },
-          {
-            "model": "muse-video-hd",
-            "server": "sv58",
-            "label": "SV58 - Muse Video 2 HD",
-            "weight": 25,
+            "weight": 100,
             "frame0_gate": true
           },
           {
             "model": "muse-sv1",
             "server": "sv62",
             "label": "SV62 - Muse Video 2 K1 HD",
+            "emergency_only": true,
             "frame0_gate": true
           }
         ]
@@ -226,7 +223,7 @@
     "script_15s_spoken_min_words": 22,
     "script_15s_spoken_max_words": 42,
     "require_identical_cliffhanger": false,
-    "chapter_min_words": 2200,
+    "chapter_min_words": 2000,
     "chapter_max_words": 2800,
     "min_chapters": 6,
     "max_chapters": 9,

@@ -135,6 +135,43 @@ def is_balance_or_rate_error(err_msg: str) -> bool:
     return is_balance_or_plan_error(err_msg) or is_concurrent_limit_error(err_msg)
 
 
+def is_task_terminal_failure(err_msg: str) -> bool:
+    """Return True when MuseFlows accepted and executed a task to terminal failed/error/cancelled state."""
+    low = str(err_msg or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "ended with status=failed",
+            "ended with status=error",
+            "ended with status=cancelled",
+            "ended with status=canceled",
+        )
+    )
+
+
+def is_healthy_and_funded(
+    api_key: str,
+    base_url: str = DEFAULT_BASE_URL,
+    min_credits: int = 10,
+) -> tuple[bool, str]:
+    """Probe GET /api/v1/me to confirm MuseFlows is online, enabled, and funded."""
+    data = check_wallet_balance(api_key, base_url=base_url)
+    if not isinstance(data, dict):
+        return False, "unreachable_or_non200"
+    cust = data.get("customer") if isinstance(data.get("customer"), dict) else data
+    if not cust.get("enabled", False):
+        return False, "account_disabled"
+    if not cust.get("api_enabled", True):
+        return False, "api_disabled"
+    try:
+        credits_val = float(cust.get("credits") or 0)
+    except (TypeError, ValueError):
+        credits_val = 0.0
+    if credits_val < float(min_credits):
+        return False, f"low_credits={credits_val:.0f}<{min_credits}"
+    return True, f"credits={credits_val:.0f}"
+
+
 def check_wallet_balance(api_key: str, base_url: str = DEFAULT_BASE_URL) -> dict[str, Any] | None:
     """Query GET /api/v1/me to inspect plan, remaining credits, and max_concurrent."""
     origin = _clean_origin(base_url)

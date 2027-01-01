@@ -14,6 +14,7 @@ Rewrite the story inside <ORIGINAL_STORY> in natural US English to be captivatin
 Requirements:
 - Length: strictly 660–710 words for the story body (excluding the final CTA lines, so total length stays around 685–735 words).
 - Opening: revise the opening lines into an irresistible, high-curiosity hook that immediately pulls readers in.
+- Do NOT invent a disembodied hand, wrist, watch, or cuff link poking around a distant doorway at the climax when the original hook does not contain it (AI video distorts floating hands/tiny props at doorways; keep the reveal either as a full doorway entrance or a clear foreground clue).
 - Style: focus on intense, sharp dialogue and fast emotional escalation.
 - Formatting: EVERY paragraph must contain strictly ONE sentence (or one line of dialogue), separated by a blank line. Never put two sentences in the same paragraph.
 - Ending: at the end of the hook inside the same block, append EXACTLY ONE of these lines:

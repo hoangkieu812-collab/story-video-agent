@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -20,6 +22,7 @@ REFS_DIR = SKILL_DIR / "references"
 LOCAL_CONFIG_PATH = SKILL_DIR / "config.local.json"
 
 sys.path.insert(0, str(SCRIPT_DIR))
+import hook_classifier  # noqa: E402
 import pipeline_manager as pm  # noqa: E402
 import validators  # noqa: E402
 
@@ -72,6 +75,71 @@ def select_openai_api_keys(story_id: str | None = None) -> list[str]:
 def load_openai_api_key(story_id: str | None = None) -> str:
     """Load primary OpenAI API key (rotated by story_id when multiple keys are configured)."""
     return select_openai_api_keys(story_id)[0]
+
+
+def is_claude_model(model: str | None) -> bool:
+    """Return True when the model id belongs to the Claude model family."""
+    return str(model or "").strip().lower().startswith("claude")
+
+
+def load_claude_api_keys() -> list[str]:
+    """Load all configured Claude API keys (env vars + config.local.json + config.json), deduplicated."""
+    keys: list[str] = []
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and not s.startswith("YOUR_") and s not in keys:
+            keys.append(s)
+
+    for env_list in ("CLAUDE_API_KEYS", "ANTHROPIC_API_KEYS"):
+        env_multi = os.environ.get(env_list, "").strip()
+        if env_multi:
+            for item in env_multi.split(","):
+                _add(item)
+    for env_single in ("CLAUDE_API_KEY", "ANTHROPIC_API_KEY"):
+        _add(os.environ.get(env_single, ""))
+
+    if LOCAL_CONFIG_PATH.exists():
+        data = json.loads(LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))
+        for item in data.get("claude_api_keys", []) or []:
+            _add(item)
+        _add(data.get("claude_api_key", ""))
+
+    cfg = pm.load_config()
+    for section in ("claude", "openai"):
+        sec_cfg = cfg.get(section, {}) or {}
+        list_key = "api_keys" if section == "claude" else "claude_api_keys"
+        single_key = "api_key" if section == "claude" else "claude_api_key"
+        for item in sec_cfg.get(list_key, []) or []:
+            _add(item)
+        _add(sec_cfg.get(single_key, ""))
+
+    if not keys:
+        raise RuntimeError(
+            "Missing Claude API key (set CLAUDE_API_KEY or claude_api_key/claude_api_keys in config.local.json)."
+        )
+    return keys
+
+
+def select_claude_api_keys(story_id: str | None = None) -> list[str]:
+    """Return configured Claude keys rotated deterministically by story_id for parallel load distribution."""
+    keys = load_claude_api_keys()
+    offset = _story_key_offset(story_id, len(keys))
+    return keys[offset:] + keys[:offset]
+
+
+def load_api_keys_for_model(model: str | None) -> list[str]:
+    """Load the API key pool matching the model family (claude-* vs gpt-*)."""
+    if is_claude_model(model):
+        return load_claude_api_keys()
+    return load_openai_api_keys()
+
+
+def select_api_keys_for_model(model: str | None, story_id: str | None = None) -> list[str]:
+    """Return story-rotated API keys matching the model family (claude-* vs gpt-*)."""
+    if is_claude_model(model):
+        return select_claude_api_keys(story_id)
+    return select_openai_api_keys(story_id)
 
 
 def extract_fenced_block_with_marker(md_path: Path, marker: str) -> str:
@@ -219,7 +287,7 @@ def call_responses_api(
     else:
         key_ring = [str(api_key).strip()]
         try:
-            for extra_k in load_openai_api_keys():
+            for extra_k in load_api_keys_for_model(chosen_model):
                 if extra_k not in key_ring:
                     key_ring.append(extra_k)
         except Exception:
@@ -234,7 +302,7 @@ def call_responses_api(
 
     use_prev_id_now = bool(previous_response_id and prefer_prev_id)
 
-    def _build_payload(with_prev_id: bool) -> dict[str, Any]:
+    def _build_payload(with_prev_id: bool, include_reasoning: bool = True) -> dict[str, Any]:
         p: dict[str, Any] = {"model": chosen_model, "stream": use_stream}
         if history and not with_prev_id:
             p["input"] = [*history, {"role": "user", "content": prompt_text}]
@@ -242,11 +310,13 @@ def call_responses_api(
             p["input"] = prompt_text
             if with_prev_id and previous_response_id:
                 p["previous_response_id"] = previous_response_id
-        if effort:
+        if effort and include_reasoning:
             p["reasoning"] = {"effort": effort}
         if max_output_tokens is not None:
             p["max_output_tokens"] = max_output_tokens
         return p
+
+    include_reasoning = bool(effort)
 
     track_quota = bool(oa_cfg.get("track_quota", False))
     env_tq = os.environ.get("OPENAI_TRACK_QUOTA", "").strip().lower()
@@ -269,7 +339,8 @@ def call_responses_api(
             "Content-Type": "application/json",
         }
         quota_before = _fetch_provider_usage(active_key, base_url) if track_quota else None
-        payload = _build_payload(use_prev_id_now)
+        payload = _build_payload(use_prev_id_now, include_reasoning=include_reasoning)
+        t_call_start = time.perf_counter()
         try:
             with requests.post(
                 f"{base_url}/responses",
@@ -294,6 +365,12 @@ def call_responses_api(
                 if r.status_code == 400:
                     err_txt = r.text
                     body_low = err_txt.lower()
+                    if include_reasoning and is_claude_model(chosen_model) and (
+                        "reasoning" in body_low or "unsupported" in body_low or "unknown parameter" in body_low
+                    ):
+                        include_reasoning = False
+                        last_err = RuntimeError(f"Claude HTTP 400 (retry without reasoning): {err_txt[:400]}")
+                        continue
                     if use_prev_id_now and history is not None:
                         # Stateless proxies reject previous_response_id; fall back immediately to full input history.
                         use_prev_id_now = False
@@ -330,6 +407,7 @@ def call_responses_api(
                     resp_id = str(data.get("id", ""))
                     text_out = validators.repair_mojibake(extract_response_text(data))
 
+            data["_latency_ms"] = int(round((time.perf_counter() - t_call_start) * 1000))
             quota_after = _fetch_provider_usage(active_key, base_url) if track_quota else None
             if quota_before is not None and quota_after is not None:
                 data["_quota_tracking"] = {
@@ -452,6 +530,8 @@ def _record_api_usage(
         "reasoning_effort": reasoning_effort,
         **metrics,
     }
+    if isinstance(raw_json, dict) and raw_json.get("_latency_ms") is not None:
+        entry["latency_ms"] = int(raw_json["_latency_ms"])
     qt = raw_json.get("_quota_tracking") if isinstance(raw_json, dict) else None
     if isinstance(qt, dict):
         entry["quota_tokens_before"] = qt.get("tokens_before")
@@ -653,16 +733,15 @@ def _resolve_step_model(cfg: dict[str, Any], step: str) -> tuple[str, str]:
 def cmd_check_models(args: argparse.Namespace) -> int:
     cfg = pm.load_config()
     oa_cfg = cfg.get("openai", {})
-    api_key = load_openai_api_key()
 
     d_model, d_eff = _resolve_step_model(cfg, "hook")
     n_model, n_eff = _resolve_step_model(cfg, "novel")
 
     _, d_txt, _ = call_responses_api(
-        api_key, cfg, "Reply with OK.", model=d_model, reasoning_effort=d_eff, max_output_tokens=16
+        select_api_keys_for_model(d_model), cfg, "Reply with OK.", model=d_model, reasoning_effort=d_eff, max_output_tokens=16
     )
     _, n_txt, _ = call_responses_api(
-        api_key, cfg, "Reply with OK.", model=n_model, reasoning_effort=n_eff, max_output_tokens=16
+        select_api_keys_for_model(n_model), cfg, "Reply with OK.", model=n_model, reasoning_effort=n_eff, max_output_tokens=16
     )
     print(
         json.dumps(
@@ -691,8 +770,8 @@ def cmd_rewrite_hook(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": f"Missing {opening_path}"}))
         return 1
 
-    api_key = select_openai_api_keys(args.story_id)
     model, effort = _resolve_step_model(cfg, "hook")
+    api_key = select_api_keys_for_model(model, args.story_id)
     rewrite_on_err = bool(oa_cfg.get("rewrite_on_validation_error", False))
     template = extract_fenced_block_with_marker(REFS_DIR / "prompt_story_and_hook.md", "<PASTE OPENING TEXT HERE>")
     prompt = template.replace("<PASTE OPENING TEXT HERE>", opening_path.read_text(encoding="utf-8").strip())
@@ -845,12 +924,29 @@ def cmd_generate_scripts(args: argparse.Namespace) -> int:
                 tag_image_block = "\n5. **ACTIVE HOOK-SPECIFIC FRAME-0 IMAGE RULES (" + ", ".join(active_non_std) + "):**\n" + "\n".join(f"   {ln}" for ln in i_lines) + "\n"
         except Exception:
             pass
+    hook_text_raw = hook_path.read_text(encoding="utf-8").strip()
+    h3_priority_rows = {int(x) for x in (cfg.get("batch", {}).get("h3_priority_rows") or [72, 132])}
+    is_h3_row = False
+    try:
+        is_h3_row = bool(row_index_val and int(row_index_val) in h3_priority_rows)
+    except (TypeError, ValueError):
+        is_h3_row = False
+    is_h3_bed_auto = bool(cfg.get("batch", {}).get("h3_priority_bed_affair_auto", True)) and hook_classifier.is_caught_in_bed_affair_hook(hook_text_raw)
+    if (is_h3_row or is_h3_bed_auto) and not custom_hook_used:
+        h3_auto_note = (
+            "- [H3_BED_AFFAIR_AUTO] MINIMAX H3 `SV33` WORD BUDGET LOCK (CRITICAL): "
+            "This hook routes directly to MiniMax H3 `SV33` (`minimax-h3-s8-720p`, 15s). "
+            "Keep total spoken dialogue strictly **25–30 spoken words** per script across 3–4 punchy lines "
+            "so MiniMax H3 finishes cleanly by `13.5–14.2s` with ZERO clipped last words! "
+            "Preserve full dramatic bedroom-catch tension without sterilizing the hook."
+        )
+        tag_video_block = (tag_video_block + "\n" if tag_video_block else "\n### 5. AUTO H3 WORD BUDGET LOCK\n") + h3_auto_note + "\n"
     template = template.replace("<ACTIVE_TAG_VIDEO_RULES>", tag_video_block)
     template = template.replace("<ACTIVE_TAG_IMAGE_RULES>", tag_image_block)
-    prompt = template.replace("<PASTE HOOK HERE>", hook_path.read_text(encoding="utf-8").strip())
+    prompt = template.replace("<PASTE HOOK HERE>", hook_text_raw)
 
-    api_key = select_openai_api_keys(args.story_id)
     model, effort = _resolve_step_model(cfg, "scripts")
+    api_key = select_api_keys_for_model(model, args.story_id)
     rewrite_on_err = bool(oa_cfg.get("rewrite_on_validation_error", False))
     prev_id: str | None = None
     history: list[dict[str, str]] = []
@@ -979,26 +1075,203 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     return {}
 
 
-def _build_blueprint_prompt(opening_text: str, hook_text: str, target_chapters: int = 8) -> str:
+def _resolve_target_story_dir(cfg: dict[str, Any], args: argparse.Namespace) -> Path:
+    """Resolve story directory directly via --story-dir (isolated A/B mode) or via manifest story_id."""
+    raw_dir = getattr(args, "story_dir", None)
+    if raw_dir:
+        return Path(str(raw_dir)).resolve()
+    if not getattr(args, "story_id", None):
+        raise RuntimeError("Either --story-id or --story-dir is required.")
+    runs_dir = pm.get_runs_dir(cfg)
+    return pm.resolve_story_dir(cfg, runs_dir, args.story_id)
+
+
+def _select_keys_with_override(model: str, story_id: str | None, key_index: int | None) -> list[str]:
+    """Return either a single pinned API key (for exact per-key quota measurement) or the rotated pool."""
+    if key_index is not None:
+        pool = load_api_keys_for_model(model)
+        idx = int(key_index)
+        if idx < 0 or idx >= len(pool):
+            raise RuntimeError(f"--key-index {idx} out of range (pool size={len(pool)} for model={model})")
+        return [pool[idx]]
+    return select_api_keys_for_model(model, story_id)
+
+
+def _assemble_standalone_story(story_dir: Path, title_line: str) -> dict[str, Any]:
+    """Assemble chapters/chapter_*.txt directly inside story_dir without touching manifest.json."""
+    chapters_dir = story_dir / "chapters"
+    chapter_files = sorted(chapters_dir.glob("chapter_*.txt"))
+    parts: list[str] = []
+    for cf in chapter_files:
+        raw = cf.read_text(encoding="utf-8").strip()
+        raw = re.sub(r"^#\s*\*\*[^\n]+\*\*\s*\n+", "", raw).strip()
+        if raw:
+            parts.append(raw)
+    clean_title = str(title_line or "UNTITLED STORY").strip().strip("*# ").upper()
+    full_txt = f"{clean_title}\n\n" + "\n\n".join(parts) + "\n"
+    full_path = story_dir / "full_story.txt"
+    full_path.write_text(full_txt, encoding="utf-8")
+    safe_title = re.sub(r'[<>:"/\\|?*]+', "", clean_title).strip() or "UNTITLED STORY"
+    title_out = story_dir / f"{safe_title}.txt"
+    title_out.write_text(full_txt, encoding="utf-8")
+    return {
+        "ok": True,
+        "standalone": True,
+        "title": clean_title,
+        "chapters": len(parts),
+        "total_words": len(full_txt.split()),
+        "full_story_path": str(full_path),
+        "title_file_path": str(title_out),
+    }
+
+
+_BLUEPRINT_MALE_NAMES: tuple[str, ...] = (
+    "Adam", "Adrian", "Arthur", "Austin", "Benjamin", "Blake", "Brad", "Bradley",
+    "Brandon", "Brett", "Brian", "Bryce", "Cameron", "Carter", "Charles", "Chase",
+    "Christopher", "Clark", "Cole", "Connor", "Cooper", "Craig", "Curtis", "Damon",
+    "Darren", "Derek", "Devin", "Dominic", "Douglas", "Drew", "Dylan", "Edward",
+    "Elliot", "Eric", "Felix", "Gabriel", "Gareth", "Gavin", "George", "Graham",
+    "Grant", "Gregory", "Harrison", "Hayden", "Henry", "Hudson", "Ian", "Isaac",
+    "Isaiah", "Jack", "Jacob", "Jared", "Jason", "Jeffrey", "Jeremy", "Jesse",
+    "Joel", "Jordan", "Joseph", "Joshua", "Julian", "Justin", "Keith", "Kenneth",
+    "Kevin", "Kyle", "Landon", "Lawrence", "Leo", "Levi", "Logan", "Lucas",
+    "Luke", "Malcolm", "Martin", "Mason", "Matthew", "Miles", "Mitchell", "Morgan",
+)
+
+_BLUEPRINT_FEMALE_NAMES: tuple[str, ...] = (
+    "Abigail", "Allison", "Amanda", "Amber", "Andrea", "Angela", "Anna", "Ashley",
+    "Audrey", "Autumn", "Bailey", "Bethany", "Brenda", "Brianna", "Bridget", "Brooke",
+    "Camille", "Caroline", "Cassandra", "Catherine", "Chelsea", "Christina", "Christine", "Courtney",
+    "Cynthia", "Danielle", "Dawn", "Deborah", "Denise", "Diana", "Diane", "Erica",
+    "Erin", "Evelyn", "Faith", "Fiona", "Gabrielle", "Grace", "Haley", "Hannah",
+    "Heather", "Holly", "Isabel", "Jacqueline", "Jamie", "Janet", "Jennifer", "Jessica",
+    "Jillian", "Joanna", "Jocelyn", "Jordan", "Julia", "Julie", "Kaitlyn", "Karen",
+    "Katherine", "Kathleen", "Kayla", "Kelly", "Kelsey", "Kimberly", "Kristen", "Kylie",
+    "Leah", "Leslie", "Lillian", "Lindsay", "Lisa", "Lydia", "Mackenzie", "Madeline",
+    "Madison", "Margaret", "Maria", "Marissa", "Megan", "Melanie", "Meredith", "Michelle",
+)
+
+_BLUEPRINT_SURNAMES: tuple[str, ...] = (
+    "Abbott", "Adams", "Alvarez", "Anderson", "Armstrong", "Atkinson", "Bailey", "Baker",
+    "Barnes", "Barton", "Becker", "Bishop", "Bowman", "Boyd", "Bradford", "Brady",
+    "Brennan", "Briggs", "Brooks", "Burgess", "Burns", "Burton", "Butler", "Caldwell",
+    "Callahan", "Campbell", "Carlson", "Carpenter", "Carr", "Carroll", "Chambers", "Chandler",
+    "Chapman", "Clark", "Clayton", "Clements", "Clifford", "Collins", "Conrad", "Conway",
+    "Cooper", "Cortez", "Crawford", "Cross", "Cunningham", "Curtis", "Dalton", "Davidson",
+    "Davis", "Dawson", "Delgado", "Dixon", "Donovan", "Douglas", "Doyle", "Duncan",
+    "Dunn", "Eaton", "Edwards", "Elliott", "Ellis", "Emerson", "Erickson", "Estrada",
+    "Farmer", "Farrell", "Ferguson", "Fields", "Fischer", "Fleming", "Fletcher", "Flores",
+    "Ford", "Foster", "Fowler", "Francis", "Franklin", "Frazier", "Freeman", "Fuller",
+)
+
+
+def _sample_blueprint_name_pool(seed_key: str, existing_text: str) -> dict[str, list[str]]:
+    """Deterministically sample a fresh, cliché-free name pool per story for newly invented characters."""
+    digest = hashlib.sha256(str(seed_key or "default-story").encode("utf-8")).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+
+    def _pick(pool: tuple[str, ...], count: int) -> list[str]:
+        avail = [n for n in pool if not re.search(rf"\b{re.escape(n)}\b", existing_text, re.IGNORECASE)]
+        src = avail if len(avail) >= count else list(pool)
+        return rng.sample(src, count)
+
+    return {
+        "male_first": _pick(_BLUEPRINT_MALE_NAMES, 6),
+        "female_first": _pick(_BLUEPRINT_FEMALE_NAMES, 6),
+        "surnames": _pick(_BLUEPRINT_SURNAMES, 6),
+    }
+
+
+def _build_blueprint_prompt(
+    opening_text: str,
+    hook_text: str,
+    target_chapters: int = 8,
+    story_seed: str = "",
+) -> str:
+    mid_ch = max(2, target_chapters // 2)
+    name_pool = _sample_blueprint_name_pool(
+        story_seed or opening_text[:120],
+        f"{opening_text}\n{hook_text}",
+    )
+    pool_block = (
+        "<ASSIGNED_NEW_CHARACTER_NAME_POOL>\n"
+        f"Male first names: {', '.join(name_pool['male_first'])}\n"
+        f"Female first names: {', '.join(name_pool['female_first'])}\n"
+        f"Surnames: {', '.join(name_pool['surnames'])}\n"
+        "</ASSIGNED_NEW_CHARACTER_NAME_POOL>"
+    )
     return (
-        f"You are a senior American drama story architect. Create a rock-solid Story Bible and an EXACT {target_chapters}-chapter Novel Blueprint "
-        "in strict JSON based on <OPENING> and <HOOK>.\n\n"
-        "CRITICAL LOGIC RULES:\n"
-        "- Lock EVERY character's name, age, alive/dead status, relationship, and exact knowledge state (who knows what, and when they learn it).\n"
-        "- Lock an explicit, contradiction-free timeline (past backstory years/ages -> wedding -> present day and hour-by-hour events).\n"
-        "- Keep all original plot points, character names, and key objects consistent with <OPENING> and <HOOK> (do NOT contradict whether parents/relatives are alive or dead, or invent impossible seasonal/location details).\n"
-        f"- Plan EXACTLY {target_chapters} chapters total (`target_chapters`: {target_chapters}). The FINAL chapter (Chapter {target_chapters}) MUST completely resolve all conflicts, expose/punish or resolve the antagonist, and establish clear closure for every main character — NEVER end on a cliffhanger.\n\n"
+        f"You are a senior American serialized-fiction story architect specializing in high-retention 6–10 chapter web novels "
+        "adapted from viral social-media hooks.\n"
+        f"Create a rock-solid Story Bible AND a page-turning, EXACT {target_chapters}-chapter Novel Blueprint in strict JSON "
+        "based on <OPENING> and <HOOK>.\n\n"
+        "=== 1. CRITICAL LOGIC & CONTINUITY RULES ===\n"
+        "- Lock EVERY character's full name, age, alive/dead status, relationship, and exact knowledge state (who knows what, and in which chapter they learn it).\n"
+        "- Lock an explicit, contradiction-free timeline (past backstory years/ages -> inciting event -> hour-by-hour present-day progression).\n"
+        "- Stay 100% faithful to all character names, core conflict, and key props already present in <OPENING> and <HOOK>.\n"
+        "- For ANY newly invented characters (including unnamed leads or missing surnames), pick names ONLY from `<ASSIGNED_NEW_CHARACTER_NAME_POOL>` below "
+        "(NEVER default to overused names like Daniel, Claire, Evan, Nora, Elena, Mercer, Bennett, Tessa, Caleb, Hale, or Vance unless already in <OPENING>/<HOOK>).\n"
+        "- Lock ONE consistent POV (`pov_lock`, e.g., \"First-person: <Protagonist Name>\") across ALL chapters — NEVER switch abruptly between 1st-person and 3rd-person.\n\n"
+        f"{pool_block}\n\n"
+        "=== 2. READER RETENTION & SERIALIZATION ARCHITECTURE (MANDATORY) ===\n"
+        "A. HOOK PAYOFF RULE (ANTI-DELAY):\n"
+        "   - Readers arrive immediately after reading <HOOK>. NEVER stall the hook climax into Chapter 2, 3, or 4.\n"
+        "   - Chapter 1 MUST build smoothly into the exact climax moment of <HOOK> by ~55–65% of Chapter 1, AND MUST advance PAST <HOOK> "
+        "in the final 35–45% to reward readers with immediate fallout and a brand-new, sharper cliffhanger.\n\n"
+        f"B. ESCALATION CURVE FOR {target_chapters} CHAPTERS (NO EARLY RESOLUTION):\n"
+        f"   - Chapters 1 to {max(1, mid_ch - 1)}: Immediate fallout, escalating emotional + practical stakes, hidden layers of betrayal, active confrontation and counter-moves.\n"
+        f"   - Midpoint (Chapter {mid_ch}): A MAJOR REVERSAL that reframes the entire conflict (not just another legal document — raise personal, emotional, or relational stakes).\n"
+        f"   - Chapters {min(target_chapters - 1, mid_ch + 1)} to {max(mid_ch + 1, target_chapters - 2)}: Antagonist COUNTERATTACKS or manipulates allies/family/public image; "
+        "NEVER arrest, neutralize, or finalize divorce/settlement with the main antagonist in Chapter 5 or 6.\n"
+        f"   - Chapter {target_chapters - 1} (Penultimate): Peak confrontation & highest personal risk; cut right before the decisive reckoning or final trap springs, pulling readers irresistibly into the finale.\n"
+        f"   - Chapter {target_chapters} (Final Chapter): Deliver the climax payoff, public/emotional accountability (catharsis), complete resolution of ALL conflicts, and an emotionally resonant final image — NEVER end Chapter {target_chapters} on a cliffhanger.\n\n"
+        "C. LAYERED OPEN LOOPS (ZEIGARNIK EFFECT):\n"
+        "   - Define 1 overarching `macro_question` spanning the whole novel.\n"
+        f"   - Every chapter 1..{target_chapters - 1} MUST resolve at least 1 active micro-question from the previous chapter while opening 1 hotter, more urgent question by its ending.\n\n"
+        f"D. CLIFFHANGER DIVERSITY & ZERO FAKE-OUT CONTRACT (Chapters 1 to {target_chapters - 1}):\n"
+        "   - Every non-final chapter MUST end on a concrete, high-tension `cliffhanger_beat` using one of these 6 types (NEVER repeat the same type in two consecutive chapters):\n"
+        "     1. REVEAL_DROP (a concrete piece of proof/message/truth that flips the protagonist's understanding)\n"
+        "     2. CONFRONTATION_INTERRUPT (a heated scene interrupted by a sudden arrival, confession, or caught-in-the-act moment)\n"
+        "     3. STAKES_ESCALATION (antagonist strikes back, threatens someone/something dear, or raises the cost of exposure)\n"
+        "     4. MORAL_OR_TIMED_DILEMMA (an impossible choice under a ticking clock)\n"
+        "     5. POWER_REVERSAL (the hunter becomes the hunted, or the victim springs an unexpected trap)\n"
+        "     6. HIDDEN_MOTIVE_TWIST (a specific concrete clue revealing who is really behind the scheme or why)\n"
+        f"   - STRICTLY FORBIDDEN CHAPTER ENDINGS (Chapters 1 to {target_chapters - 1}):\n"
+        "     * NO sleepy/passive endings (turning off the lamp, going to bed, sitting alone staring at the floor, \"waiting for morning\").\n"
+        "     * NO bureaucratic/stalling endings (calling customer service closed for the weekend, automated \"under review\" emails, scheduling a court/attorney date for Monday, locking a briefcase for tomorrow).\n"
+        "     * NO vague cliché teasers (\"There's something else you don't know\", \"You don't know everything yet\") without a concrete detail.\n"
+        "     * NO FAKE-OUTS / BAIT-AND-SWITCH: Whatever triggers the cliffhanger at the end of Chapter K (a caller, an arriving car, a message, a revelation) "
+        "MUST be 100% real and paid off immediately in the opening scene of Chapter K+1 (defined explicitly in `next_chapter_payoff_contract`). Never turn a cliffhanger into a spam text, wrong number, or delivery van.\n\n"
+        "E. EMOTIONAL WEIGHT OVER DRY PROCEDURE:\n"
+        "   - Keep human drama, betrayal, dignity, family/friend loyalties, and sharp face-to-face dialogue (target 45–70% dialogue lines per chapter) at the center — avoid turning Act 2 and Act 3 into dry legal/accounting paperwork.\n\n"
+        "=== 3. STRICT JSON OUTPUT SCHEMA ===\n"
         "Output ONLY ONE ```json ... ``` block with this exact schema:\n"
         "{\n"
         '  "title": "UPPERCASE ENGLISH TITLE",\n'
         f'  "target_chapters": {target_chapters},\n'
+        '  "pov_lock": "First-person: <Protagonist Name>",\n'
+        '  "macro_question": "The central dramatic question driving the entire novel until the finale",\n'
         '  "timeline": ["...", "..."],\n'
         '  "characters": [\n'
-        '    {"name": "...", "age": "...", "status": "alive|dead", "role": "...", "initial_knowledge": "..."}\n'
+        '    {"name": "...", "age": "...", "status": "alive|dead", "role": "...", "secret_or_motive": "...", "initial_knowledge": "..."}\n'
         "  ],\n"
         '  "clues_and_rules": ["...", "..."],\n'
         '  "chapters": [\n'
-        '    {"chapter": 1, "title": "ALL CAPS CHAPTER TITLE", "goal": "...", "key_events": ["..."], "ending_state": "..."}\n'
+        "    {\n"
+        '      "chapter": 1,\n'
+        '      "title": "ALL CAPS CHAPTER TITLE",\n'
+        '      "arc_role": "HOOK_PAYOFF | RISING_PRESSURE | MIDPOINT_REVERSAL | COUNTERATTACK | ALL_IS_LOST | PENULTIMATE_CLIMAX | FINALE_RESOLUTION",\n'
+        '      "opening_pickup": "Exact first scene picking up immediately from the prior chapter cliffhanger (or leading smoothly into <HOOK> for Ch 1) without repeating prior prose",\n'
+        '      "goal": "Core dramatic and emotional objective of this chapter",\n'
+        '      "key_events": ["Beat 1 (resolve prior cliffhanger)", "Beat 2 (escalate conflict/dialogue)", "Beat 3 (shift in power/emotion)"],\n'
+        '      "dialogue_focus": "Key face-to-face confrontation or high-tension conversation driving the chapter",\n'
+        '      "open_loops_closed": ["Which prior question/tension is genuinely paid off here"],\n'
+        '      "open_loops_opened": ["Specific new urgent question pulling the reader to the next chapter (empty list for final chapter)"],\n'
+        '      "cliffhanger_type": "REVEAL_DROP | CONFRONTATION_INTERRUPT | STAKES_ESCALATION | MORAL_OR_TIMED_DILEMMA | POWER_REVERSAL | HIDDEN_MOTIVE_TWIST | FINAL_CLOSURE",\n'
+        '      "cliffhanger_beat": "Concrete final moment (exact action/reveal/line) ending the chapter — NO sleep, NO waiting for Monday, NO vague teaser (for final chapter: resonant closing image)",\n'
+        '      "next_chapter_payoff_contract": "Exact real consequence that Chapter K+1 MUST deliver in its first 300 words (null for final chapter)",\n'
+        '      "ending_state": "Concise factual snapshot at chapter end for continuity"\n'
+        "    }\n"
         "  ]\n"
         "}\n\n"
         f"<OPENING>\n{opening_text}\n</OPENING>\n\n<HOOK>\n{hook_text}\n</HOOK>"
@@ -1008,9 +1281,9 @@ def _build_blueprint_prompt(opening_text: str, hook_text: str, target_chapters: 
 def cmd_generate_blueprint(args: argparse.Namespace) -> int:
     cfg = pm.load_config()
     oa_cfg = cfg.get("openai", {})
-    target_chapters = max(6, min(9, int(oa_cfg.get("novel_target_chapters") or 8)))
-    runs_dir = pm.get_runs_dir(cfg)
-    story_dir = pm.resolve_story_dir(cfg, runs_dir, args.story_id)
+    target_chapters = max(6, min(10, int(oa_cfg.get("novel_target_chapters") or 8)))
+    story_dir = _resolve_target_story_dir(cfg, args)
+    story_label = getattr(args, "story_id", None) or story_dir.name
     hook_path = story_dir / "hook.txt"
     opening_path = story_dir / "opening.txt"
     if not hook_path.exists():
@@ -1019,13 +1292,20 @@ def cmd_generate_blueprint(args: argparse.Namespace) -> int:
 
     opening_txt = opening_path.read_text(encoding="utf-8").strip() if opening_path.exists() else ""
     hook_txt = hook_path.read_text(encoding="utf-8").strip()
-    model, effort = _resolve_step_model(cfg, "blueprint")
-    api_key = select_openai_api_keys(args.story_id)
+    def_model, def_effort = _resolve_step_model(cfg, "blueprint")
+    model = str(getattr(args, "model", None) or def_model)
+    effort = str(getattr(args, "effort", None) or def_effort)
+    api_key = _select_keys_with_override(model, story_label, getattr(args, "key_index", None))
 
     _, raw_reply, raw_json = call_responses_api(
         api_key,
         cfg,
-        _build_blueprint_prompt(opening_txt, hook_txt, target_chapters=target_chapters),
+        _build_blueprint_prompt(
+            opening_txt,
+            hook_txt,
+            target_chapters=target_chapters,
+            story_seed=story_label,
+        ),
         model=model,
         reasoning_effort=effort,
     )
@@ -1044,11 +1324,12 @@ def cmd_generate_blueprint(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "ok": True,
-                "story_id": args.story_id,
+                "story_id": story_label,
                 "model": model,
                 "reasoning_effort": effort,
                 "title": title,
                 "target_chapters": bp.get("target_chapters", len(bp.get("chapters", []))),
+                "pov_lock": bp.get("pov_lock"),
                 "blueprint_path": str(story_dir / "blueprint.json"),
                 "usage": usage,
             },
@@ -1090,7 +1371,7 @@ def _clean_chapter_headers(txt: str) -> str:
     return txt.strip()
 
 
-def _chapter_stats(txt: str, ch_min: int = 2200, ch_max: int = 2800) -> list[dict[str, Any]]:
+def _chapter_stats(txt: str, ch_min: int = 2000, ch_max: int = 2800) -> list[dict[str, Any]]:
     parts = [c.strip() for c in re.split(r"(?m)(?=^CHAPTER\s+\d+:)", txt) if c.strip()]
     out: list[dict[str, Any]] = []
     for c in parts:
@@ -1139,11 +1420,13 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
     cfg = pm.load_config()
     oa_cfg = cfg.get("openai", {})
     val_cfg = cfg.get("validation", {})
-    ch_target_words = int(oa_cfg.get("novel_chapter_target_words") or 2500)
-    ch_min = int(val_cfg.get("chapter_min_words", 2200))
+    ch_target_words = int(oa_cfg.get("novel_chapter_target_words") or 2150)
+    prompt_target_words = ch_target_words
+    ch_min = int(val_cfg.get("chapter_min_words", 2000))
     ch_max = int(val_cfg.get("chapter_max_words", 2800))
-    runs_dir = pm.get_runs_dir(cfg)
-    story_dir = pm.resolve_story_dir(cfg, runs_dir, args.story_id)
+    story_dir = _resolve_target_story_dir(cfg, args)
+    story_label = getattr(args, "story_id", None) or story_dir.name
+    standalone_dir = bool(getattr(args, "story_dir", None))
     hook_path = story_dir / "hook.txt"
     chapters_dir = story_dir / "chapters"
     chapters_dir.mkdir(parents=True, exist_ok=True)
@@ -1153,22 +1436,36 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
 
     bp_path = story_dir / "blueprint.json"
     if not bp_path.exists():
-        bp_rc = cmd_generate_blueprint(argparse.Namespace(story_id=args.story_id))
+        bp_rc = cmd_generate_blueprint(
+            argparse.Namespace(
+                story_id=getattr(args, "story_id", None),
+                story_dir=getattr(args, "story_dir", None),
+                model=getattr(args, "model", None),
+                effort=getattr(args, "effort", None),
+                key_index=getattr(args, "key_index", None),
+            )
+        )
         if bp_rc != 0:
             return bp_rc
     bp = json.loads(bp_path.read_text(encoding="utf-8"))
 
-    novel_model, novel_effort = _resolve_step_model(cfg, "novel")
-    api_key = select_openai_api_keys(args.story_id)
+    def_model, def_effort = _resolve_step_model(cfg, "novel")
+    novel_model = str(getattr(args, "model", None) or def_model)
+    novel_effort = str(getattr(args, "effort", None) or def_effort)
+    api_key = _select_keys_with_override(novel_model, story_label, getattr(args, "key_index", None))
     hook_txt = hook_path.read_text(encoding="utf-8").strip()
 
     title_line = str(bp.get("title") or "UNTITLED STORY").strip().upper()
     bp_chapters = bp.get("chapters") or []
-    target_total_ch = max(6, min(9, int(oa_cfg.get("novel_target_chapters") or bp.get("target_chapters") or len(bp_chapters) or 8)))
+    target_total_ch = max(6, min(10, int(oa_cfg.get("novel_target_chapters") or bp.get("target_chapters") or len(bp_chapters) or 8)))
+    pov_lock = str(bp.get("pov_lock") or "Keep the EXACT same POV as <HOOK> across every single chapter.").strip()
+    macro_question = str(bp.get("macro_question") or "").strip()
 
     bible_compact = json.dumps(
         {
             "title": title_line,
+            "pov_lock": pov_lock,
+            "macro_question": macro_question,
             "timeline": bp.get("timeline", []),
             "characters": bp.get("characters", []),
             "clues_and_rules": bp.get("clues_and_rules", []),
@@ -1197,6 +1494,7 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
     all_chapter_stats: list[dict[str, Any]] = []
     usages: list[dict[str, Any]] = []
     warnings: list[str] = []
+    bp_by_num = {int(c.get("chapter", 0) or 0): c for c in bp_chapters if isinstance(c, dict)}
 
     for ch_cursor in range(1, target_total_ch + 1):
         out_file = chapters_dir / f"chapter_{ch_cursor:02d}.txt"
@@ -1219,52 +1517,75 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
                 all_chapter_stats.extend(stats_batch)
                 saved_files.append(str(out_file))
                 words_list = existing_body.split()
-                tail_excerpt = " ".join(words_list[-260:]) if words_list else ""
+                tail_excerpt = " ".join(words_list[-220:]) if words_list else ""
                 if ch_cursor in existing_facts_by_ch:
                     rolling_facts.append(existing_facts_by_ch[ch_cursor])
                 elif stats_batch:
                     rolling_facts.append(f"[Ch {ch_cursor}] Completed: {', '.join(s['header'] for s in stats_batch)}")
                 continue
-        batch_plan = [c for c in bp_chapters if int(c.get("chapter", 0) or 0) == ch_cursor]
-        plan_txt = json.dumps(batch_plan, ensure_ascii=False)
+
+        ch_plan_obj = bp_by_num.get(ch_cursor, {})
+        plan_txt = json.dumps([ch_plan_obj] if ch_plan_obj else [], ensure_ascii=False)
+        prior_plan_obj = bp_by_num.get(ch_cursor - 1, {}) if ch_cursor > 1 else {}
+        prior_payoff = str(prior_plan_obj.get("next_chapter_payoff_contract") or "").strip()
+        cliff_beat = str(ch_plan_obj.get("cliffhanger_beat") or "").strip()
+        cliff_type = str(ch_plan_obj.get("cliffhanger_type") or "").strip()
+        opening_pickup = str(ch_plan_obj.get("opening_pickup") or "").strip()
         facts_txt = "\n".join(rolling_facts[-20:]) if rolling_facts else "(Initial chapter — start directly from HOOK/OPENING.)"
 
         if ch_cursor == 1:
             context_block = f"<HOOK>\n{hook_txt}\n</HOOK>"
             ch1_guard = (
-                "- IMPORTANT FOR CHAPTER 1: `<HOOK>` is ONLY a short opening teaser (~700 words). "
-                f"You MUST expand Chapter 1 into a full opening chapter of ~{ch_target_words} words "
-                f"(strictly {ch_min}–{ch_max} words) with complete scenes, sensory detail, internal tension, and dialogue — "
-                "NEVER summarize or stop at Hook length.\n"
+                "- HOOK PAYOFF RULE FOR CHAPTER 1 (CRITICAL): Readers just finished `<HOOK>` (~700 words) and clicked to see what happens NEXT.\n"
+                "  * Build richly into `<HOOK>`'s exact climax moment by ~55–65% of Chapter 1 (never rush, never stall past Chapter 1).\n"
+                "  * Spend the final 35–45% advancing PAST `<HOOK>` with immediate emotional fallout and ending RIGHT on Chapter 1's `cliffhanger_beat`.\n"
             )
         else:
+            payoff_block = (
+                f"\n<PRIOR_PAYOFF_CONTRACT>\n{prior_payoff}\n</PRIOR_PAYOFF_CONTRACT>\n"
+                if prior_payoff
+                else ""
+            )
             context_block = (
-                f"<FACTS_SO_FAR>\n{facts_txt}\n</FACTS_SO_FAR>\n\n"
+                f"<FACTS_SO_FAR>\n{facts_txt}\n</FACTS_SO_FAR>"
+                f"{payoff_block}\n"
                 f"<PREVIOUS_CHAPTER_ENDING>\n{tail_excerpt}\n</PREVIOUS_CHAPTER_ENDING>"
             )
-            ch1_guard = ""
+            ch1_guard = (
+                "- SEAMLESS OPENING & ANTI-FAKE-OUT RULE (CRITICAL):\n"
+                f"  * Open immediately at `opening_pickup`: {opening_pickup or 'Pick up the exact next beat after the prior cliffhanger.'}\n"
+                "  * Deliver the REAL consequence of `<PRIOR_PAYOFF_CONTRACT>` within the first 300 words — ZERO fake-outs, wrong numbers, spam texts, or delivery vans.\n"
+                "  * NEVER copy-paste, echo, or recycle whole sentences verbatim from `<PREVIOUS_CHAPTER_ENDING>`.\n"
+            )
 
-        ending_rule = (
-            "This is the FINAL chapter. Resolve ALL conflicts, villain accountability, and character fates completely "
-            "before writing `THE END` as the final line inside the `text` block (NEVER end on a cliffhanger)."
-            if is_final_batch
-            else "Do NOT write `THE END` yet; end this chapter on a strong narrative hook."
-        )
+        if is_final_batch:
+            ending_rule = (
+                "This is the FINAL chapter. Deliver peak climax payoff, emotional catharsis, and complete resolution of ALL conflicts, "
+                "villain accountability, and character fates before ending with a resonant closing image and `THE END` as the final line inside the `text` block (NEVER end on a cliffhanger)."
+            )
+        else:
+            ending_rule = (
+                f"Do NOT write `THE END` yet. End this chapter EXACTLY on the planned {cliff_type or 'CLIFFHANGER'} beat"
+                + (f": {cliff_beat}" if cliff_beat else " (a concrete, real, high-tension moment).")
+                + "\n  * HARD BANS: NO turning off lights / going to sleep / waiting for morning or Monday; NO automated voicemail / customer-service closed / 'under review' emails; "
+                "NO vague cliché teasers ('there's something else you don't know'); NO reflective wrap-up paragraphs AFTER the cliffhanger line."
+            )
 
         batch_prompt = (
-            "Write the requested chapter of an American English novel following <STORY_BIBLE> and <CHAPTER_PLAN> strictly. "
+            "Write the requested chapter of a gripping American English serialized novel following <STORY_BIBLE> and <CHAPTER_PLAN> strictly. "
             "Never contradict character ages, alive/dead status, timeline facts, or clue rules.\n\n"
-            "FORMATTING & LENGTH:\n"
-            f"- Write ONLY CHAPTER {ch_cursor}.\n"
-            f"- Target approximately {ch_target_words} words for this single chapter (strictly aim for {ch_min}–{ch_max} words; "
-            f"do NOT underwrite below {ch_min} or pad beyond {ch_max}; develop each beat thoroughly with natural US English, short readable paragraphs, and vivid dialogue).\n"
+            "POV, CRAFT & RETENTION:\n"
+            f"- POV LOCK (STRICT): {pov_lock} — NEVER switch between 1st-person and 3rd-person.\n"
+            "- Write ONLY CHAPTER " + str(ch_cursor) + ".\n"
+            f"- LENGTH DISCIPLINE: Aim for **~{prompt_target_words} words** (acceptable window {ch_min}–{ch_max}; **HARD CEILING 2,700 words** — DO NOT pad past 2,700 words).\n"
+            "- DIALOGUE & PACING: Natural US English, short mobile-readable paragraphs (1–3 sentences), rich emotional tension and **45–70% dialogue lines** (avoid walls of dry narration or legal paperwork).\n"
             f"{ch1_guard}"
             "- Use exact single-line header: `CHAPTER N:ALL CAPS TITLE` (no `#`, no `*`, Arabic numerals, no space after colon).\n"
             f"- {ending_rule}\n\n"
             "OUTPUT FORMAT:\n"
             "1. First, output ONE ```text ... ``` block containing ONLY this chapter.\n"
             "2. Immediately after, output ONE concise ```facts ... ``` block (4–6 short bullet lines) recording "
-            "new timeline updates, character locations/status changes, and revealed secrets for continuity.\n\n"
+            "new timeline updates, character locations/status changes, revealed secrets, and open loops for continuity.\n\n"
             f"<STORY_BIBLE>\n{bible_compact}\n</STORY_BIBLE>\n\n"
             f"<CHAPTER_PLAN>\n{plan_txt}\n</CHAPTER_PLAN>\n\n"
             f"{context_block}"
@@ -1280,7 +1601,7 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
                     f"{batch_prompt}\n\n"
                     f"<COMPLETION_CORRECTION>\n"
                     f"Previous draft was rejected as incomplete/truncated: {'; '.join(last_comp_issues)}.\n"
-                    f"Write the ENTIRE CHAPTER {ch_cursor} completely ({ch_target_words} words, >=1500 words), "
+                    f"Write the ENTIRE CHAPTER {ch_cursor} completely (~{prompt_target_words} words, >=1500 words, <=2700 words), "
                     f"ending on a full finished sentence inside a closed ```text ... ``` block"
                     + (" followed by `THE END`." if is_final_batch else ".")
                     + "\n</COMPLETION_CORRECTION>"
@@ -1320,7 +1641,7 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
                 json.dumps(
                     {
                         "ok": False,
-                        "story_id": args.story_id,
+                        "story_id": story_label,
                         "error": f"Chapter {ch_cursor} failed completeness check after 3 attempts: {'; '.join(last_comp_issues)}",
                     },
                     ensure_ascii=False,
@@ -1339,7 +1660,7 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
         saved_files.append(str(out_file))
 
         words_list = body_clean.split()
-        tail_excerpt = " ".join(words_list[-260:]) if words_list else ""
+        tail_excerpt = " ".join(words_list[-220:]) if words_list else ""
         if new_facts:
             rolling_facts.append(f"[Ch {ch_cursor}] " + " | ".join(f.lstrip("-* ") for f in new_facts[:6]))
         elif stats_batch:
@@ -1348,23 +1669,27 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
 
     facts_file.write_text("\n".join(rolling_facts) + "\n", encoding="utf-8")
 
-    asm_cmd = [sys.executable, str(SCRIPT_DIR / "pipeline_manager.py"), "assemble-story", "--story-id", args.story_id, "--title", title_line, "--compact"]
-    asm_proc = subprocess.run(asm_cmd, capture_output=True, text=True, encoding="utf-8")
-    if asm_proc.returncode != 0:
-        print(json.dumps({"ok": False, "error": asm_proc.stderr or asm_proc.stdout}))
-        return 1
+    if standalone_dir:
+        asm_obj = _assemble_standalone_story(story_dir, title_line)
+    else:
+        asm_cmd = [sys.executable, str(SCRIPT_DIR / "pipeline_manager.py"), "assemble-story", "--story-id", args.story_id, "--title", title_line, "--compact"]
+        asm_proc = subprocess.run(asm_cmd, capture_output=True, text=True, encoding="utf-8")
+        if asm_proc.returncode != 0:
+            print(json.dumps({"ok": False, "error": asm_proc.stderr or asm_proc.stdout}))
+            return 1
+        asm_obj = json.loads(asm_proc.stdout.strip() or "{}")
 
     print(
         json.dumps(
             {
                 "ok": True,
-                "story_id": args.story_id,
+                "story_id": story_label,
                 "model": novel_model,
                 "reasoning_effort": novel_effort,
                 "chapter_files": saved_files,
                 "chapter_stats": all_chapter_stats,
                 "word_count_warnings": warnings,
-                "assemble": json.loads(asm_proc.stdout.strip() or "{}"),
+                "assemble": asm_obj,
                 "usage": usages,
             },
             ensure_ascii=False,
@@ -1373,11 +1698,168 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
     return 0
 
 
+_SLEEPY_OR_BUREAUCRATIC_END_RE = re.compile(
+    r"\b(?:"
+    r"fell\s+asleep|went\s+to\s+bed|turned\s+off\s+the\s+(?:light|lamp)|slept\s+through\s+the\s+night|"
+    r"waiting\s+for\s+morning|waited\s+for\s+morning|monday\s+through\s+friday|remains?\s+under\s+review|"
+    r"locked\s+the\s+briefcase|locked\s+the\s+screen\s+and\s+put\s+the\s+phone\s+away|"
+    r"no\s+date\s+attached|let\s+the\s+questions\s+wait|expected\s+date\s+of\s+the\s+final\s+hearing"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_VAGUE_TEASER_RE = re.compile(
+    r"\b(?:"
+    r"there['’]?s\s+something\s+else\s+(?:she|he|they|you)\s+(?:didn['’]?t|don['’]?t)\s+(?:tell|know)|"
+    r"you\s+still\s+don['’]?t\s+know\s+everything|"
+    r"more\s+i\s+need\s+to\s+tell\s+you"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_narration_first_person_ratio(body_lines: list[str]) -> float:
+    """Measure density of 1st-person pronouns (I/my/me) outside double quotes to detect abrupt 1st<->3rd POV flips."""
+    narr_words: list[str] = []
+    for ln in body_lines:
+        stripped = re.sub(r'["“][^"”]*["”]', " ", ln)
+        narr_words.extend(re.findall(r"[A-Za-z'’]+", stripped.lower()))
+    if not narr_words:
+        return 0.0
+    fp = sum(1 for w in narr_words if w in {"i", "my", "me", "mine", "myself", "i'm", "i'd", "i've", "i'll"})
+    return round(fp / len(narr_words) * 100.0, 2)
+
+
+def _run_deterministic_novel_checks(
+    full_txt: str,
+    bp: dict[str, Any],
+    ch_min: int = 2000,
+    ch_max: int = 2800,
+) -> dict[str, Any]:
+    """Layer-1 zero-token forensic checks for retention, formatting, POV, seams, and pacing hygiene."""
+    chs = [c.strip() for c in re.split(r"(?m)(?=^CHAPTER\s+\d+:)", full_txt) if c.strip() and re.match(r"^CHAPTER\s+\d+:", c.strip())]
+    chapter_metrics: list[dict[str, Any]] = []
+    flags: list[dict[str, Any]] = []
+
+    prev_tail_tokens: list[str] = []
+    prev_tail_sents: set[str] = set()
+    fp_ratios: list[float] = []
+    vague_teaser_chapters: list[int] = []
+
+    for idx, ch in enumerate(chs, 1):
+        lines = [ln.strip() for ln in ch.splitlines() if ln.strip()]
+        hdr = lines[0] if lines else ""
+        body_lines = lines[1:]
+        is_final = idx == len(chs)
+        words = len(ch.split())
+        dlg_lines = sum(1 for ln in body_lines if '"' in ln or "“" in ln)
+        dlg_pct = round(dlg_lines / max(1, len(body_lines)) * 100.0, 1)
+        avg_pw = round(sum(len(ln.split()) for ln in body_lines) / max(1, len(body_lines)), 1)
+        fp_ratio = _extract_narration_first_person_ratio(body_lines)
+        fp_ratios.append(fp_ratio)
+
+        narrative_lines = [ln for ln in body_lines if not re.match(r"^THE END$", ln, re.IGNORECASE)]
+        body_words = " ".join(narrative_lines).split()
+        head_200 = body_words[:200]
+        tail_120 = " ".join(body_words[-120:])
+
+        ch_flags: list[str] = []
+        if not re.match(rf"^CHAPTER\s+{idx}:[A-Z0-9 '\-:,!?.\"&]+$", hdr):
+            ch_flags.append(f"bad_header:{hdr}")
+        if words < 1800 or words > 2850:
+            sev = "high" if (words < 1500 or words > 3400) else "medium"
+            flags.append({"severity": sev, "chapter": f"Ch {idx}", "category": "length", "description": f"Chapter {idx} word count {words} outside [1800, 2850] (target {ch_min}-{ch_max})."})
+            ch_flags.append(f"length:{words}")
+        if dlg_pct < 30.0:
+            flags.append({"severity": "medium", "chapter": f"Ch {idx}", "category": "low_dialogue", "description": f"Dialogue line ratio is only {dlg_pct}% (<30%), risking slow prose."})
+            ch_flags.append(f"low_dlg:{dlg_pct}%")
+        if avg_pw > 35.0:
+            flags.append({"severity": "low", "chapter": f"Ch {idx}", "category": "dense_paragraphs", "description": f"Average paragraph length {avg_pw}w (>35w) hurts mobile readability."})
+            ch_flags.append(f"dense_para:{avg_pw}")
+
+        # Verbatim seam duplication check (8-gram overlap + sentence overlap)
+        if idx > 1 and prev_tail_tokens:
+            cur_head_tokens = [w.lower().strip(".,!?\"'“”’():;—-") for w in head_200]
+            prev_8 = {" ".join(prev_tail_tokens[i : i + 8]) for i in range(max(0, len(prev_tail_tokens) - 7))}
+            cur_8 = {" ".join(cur_head_tokens[i : i + 8]) for i in range(max(0, len(cur_head_tokens) - 7))}
+            overlap_8 = prev_8 & cur_8
+            cur_head_sents = {s.strip().lower() for s in re.split(r"(?<=[.!?])\s+", " ".join(head_200)) if len(s.strip().split()) >= 7}
+            dup_sents = prev_tail_sents & cur_head_sents
+            if len(overlap_8) >= 3 or len(dup_sents) >= 2:
+                flags.append({"severity": "high", "chapter": f"Ch {idx}", "category": "copy_paste_opening", "description": f"Ch {idx} opening repeats verbatim prose from end of Ch {idx - 1} ({len(overlap_8)} 8-grams / {len(dup_sents)} sentences)."})
+                ch_flags.append("copy_paste_opening")
+
+        if not is_final:
+            m_sleep = _SLEEPY_OR_BUREAUCRATIC_END_RE.search(tail_120)
+            if m_sleep:
+                flags.append({"severity": "medium", "chapter": f"Ch {idx}", "category": "weak_ending_pattern", "description": f"Ending contains passive/sleepy/bureaucratic marker: '{m_sleep.group(0)}'."})
+                ch_flags.append(f"sleepy_end:{m_sleep.group(0)}")
+            if _VAGUE_TEASER_RE.search(tail_120):
+                vague_teaser_chapters.append(idx)
+        else:
+            if not body_lines or not re.match(r"^THE END$", body_lines[-1], re.IGNORECASE):
+                flags.append({"severity": "high", "chapter": f"Ch {idx}", "category": "missing_the_end", "description": "Final chapter missing 'THE END' line."})
+                ch_flags.append("missing_the_end")
+
+        if validators._MOJIBAKE_UTF8_RE.search(ch):
+            flags.append({"severity": "medium", "chapter": f"Ch {idx}", "category": "mojibake", "description": "UTF-8 mojibake detected."})
+            ch_flags.append("mojibake")
+
+        chapter_metrics.append({
+            "chapter": idx,
+            "header": hdr,
+            "words": words,
+            "paragraphs": len(narrative_lines),
+            "avg_para_words": avg_pw,
+            "dialogue_pct": dlg_pct,
+            "first_person_pct": fp_ratio,
+            "flags": ch_flags,
+        })
+
+        prev_tail_tokens = [w.lower().strip(".,!?\"'“”’():;—-") for w in body_words[-200:]]
+        prev_tail_sents = {s.strip().lower() for s in re.split(r"(?<=[.!?])\s+", " ".join(body_words[-200:])) if len(s.strip().split()) >= 7}
+
+    # POV flip detection across chapters
+    if len(fp_ratios) >= 2:
+        first_person_majority = sum(1 for r in fp_ratios if r >= 2.0) >= (len(fp_ratios) / 2.0)
+        if first_person_majority:
+            for i, r in enumerate(fp_ratios, 1):
+                if r < 0.8:
+                    flags.append({"severity": "high", "chapter": f"Ch {i}", "category": "pov_flip", "description": f"Suspected POV flip to 3rd-person in Ch {i} (1st-person pronoun density={r}% vs majority 1st-person)."})
+                    chapter_metrics[i - 1]["flags"].append("pov_flip")
+
+    if len(vague_teaser_chapters) >= 2:
+        flags.append({"severity": "medium", "chapter": f"Ch {vague_teaser_chapters}", "category": "repetitive_vague_teaser", "description": f"Vague teaser cliché repeated across chapters {vague_teaser_chapters}."})
+
+    total_words = sum(m["words"] for m in chapter_metrics)
+    avg_words = round(total_words / max(1, len(chapter_metrics)), 1)
+    avg_dlg = round(sum(m["dialogue_pct"] for m in chapter_metrics) / max(1, len(chapter_metrics)), 1)
+    return {
+        "chapters_count": len(chapter_metrics),
+        "total_words": total_words,
+        "avg_words_per_chapter": avg_words,
+        "avg_dialogue_pct": avg_dlg,
+        "pov_first_person_pct_by_ch": fp_ratios,
+        "chapter_metrics": chapter_metrics,
+        "flags": flags,
+        "high_flags_count": sum(1 for f in flags if f["severity"] == "high"),
+        "medium_flags_count": sum(1 for f in flags if f["severity"] == "medium"),
+    }
+
+
 def _run_single_audit_pass(
     cfg: dict[str, Any],
     story_dir: Path,
     story_id: str,
+    *,
+    model_override: str | None = None,
+    effort_override: str | None = None,
+    key_index: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    val_cfg = cfg.get("validation", {})
+    ch_min = int(val_cfg.get("chapter_min_words", 2000))
+    ch_max = int(val_cfg.get("chapter_max_words", 2800))
+
     opening_path = story_dir / "opening.txt"
     hook_path = story_dir / "hook.txt"
     bp_path = story_dir / "blueprint.json"
@@ -1385,39 +1867,79 @@ def _run_single_audit_pass(
     full_path = story_dir / "full_story.txt"
 
     full_txt = full_path.read_text(encoding="utf-8").strip()
-    full_words = full_txt.split()
-    ending_excerpt = " ".join(full_words[-1000:])
-    chs = [c.strip() for c in re.split(r"(?m)(?=^CHAPTER\s+\d+:)", full_txt) if c.strip().startswith("CHAPTER")]
-    ch_summary = [{"header": c.splitlines()[0].strip(), "words": len(c.split())} for c in chs]
+    bp_txt = bp_path.read_text(encoding="utf-8").strip() if bp_path.exists() else "{}"
+    try:
+        bp_obj = json.loads(bp_txt)
+    except Exception:
+        bp_obj = {}
+
+    det_checks = _run_deterministic_novel_checks(full_txt, bp_obj, ch_min=ch_min, ch_max=ch_max)
+
+    chs = [c.strip() for c in re.split(r"(?m)(?=^CHAPTER\s+\d+:)", full_txt) if c.strip() and re.match(r"^CHAPTER\s+\d+:", c.strip())]
+    seam_blocks: list[str] = []
+    for idx, ch in enumerate(chs, 1):
+        lines = [ln.strip() for ln in ch.splitlines() if ln.strip()]
+        hdr = lines[0] if lines else f"CHAPTER {idx}"
+        body_words = " ".join(lines[1:]).split()
+        is_final = idx == len(chs)
+        open_ex = " ".join(body_words[:220])
+        close_ex = " ".join(body_words[-900:]) if is_final else " ".join(body_words[-260:])
+        m = det_checks["chapter_metrics"][idx - 1] if idx - 1 < len(det_checks["chapter_metrics"]) else {}
+        seam_blocks.append(
+            f"=== {hdr} (words={m.get('words')}, dlg={m.get('dialogue_pct')}%, 1stP={m.get('first_person_pct')}%) ===\n"
+            f"[OPENING 220w]: {open_ex}\n"
+            f"[CLOSING {'900w' if is_final else '260w'}]: {close_ex}"
+        )
+    seams_txt = "\n\n".join(seam_blocks)
 
     audit_prompt = (
-        "Perform a strict logic and continuity audit on this adapted novel using the compact story packet below.\n"
-        "Check for:\n"
-        "1. Character contradictions (alive vs dead, names, ages, relationships)\n"
-        "2. Timeline, location, or seasonal contradictions\n"
+        "You are a Senior Developmental Editor and Serialized Web-Novel QA Specialist.\n"
+        "Perform a STRICT 10-pillar logic, continuity, and reader-retention audit on this adapted novel using the full story packet and chapter seams below.\n\n"
+        "THE 10 AUDIT PILLARS:\n"
+        "1. Character continuity (alive vs dead, names, ages, relationships)\n"
+        "2. Timeline, location, seasonal, and physical logic\n"
         "3. Information leaks (characters knowing facts before they were revealed)\n"
-        "4. Implausible actions or broken clue logic\n"
-        "5. Ending completeness (did the final chapter genuinely resolve all main conflicts, or did it cut off on a cliffhanger with 'THE END'?)\n"
-        "6. Fidelity to <OPENING> and <HOOK>\n\n"
+        "4. Clue & motivation plausibility\n"
+        "5. Fidelity to <OPENING>/<HOOK> AND **Hook Payoff Timing**: Flag HIGH if `<HOOK>` climax is delayed past Chapter 1 (readers expect Ch 1 to reach and push past `<HOOK>`).\n"
+        "6. **Cliffhanger Strength & Diversity** (Ch 1..N-1): Check every non-final closing. Flag sleepy/lamp-off, waiting-for-Monday/morning, automated emails, or repetitive vague teasers.\n"
+        "7. **Anti-Fake-Out Seam Verification**: Compare EVERY Ch K closing directly against Ch K+1 opening inside <CHAPTER_SEAMS>. Flag HIGH for ANY bait-and-switch (e.g., mystery phone -> spam/pharmacy text, approaching car -> delivery van, 'account update' -> 'still under review').\n"
+        "8. **Pacing & Escalation Curve**: Check midpoint reversal and confirm the main antagonist is NOT prematurely arrested/neutralized/divorced in Ch 5–6.\n"
+        "9. **POV, Dialogue & Prose Craft**: Flag POV flips (1st<->3rd), verbatim copy-paste openings, low dialogue (<30%), excessive chapter length (>2,850w), or dry bureaucracy replacing emotional stakes.\n"
+        "10. **Finale Resolution & Emotional Catharsis**: Did the final chapter genuinely resolve ALL conflicts with satisfying payoff (no accidental cliffhanger with 'THE END')?\n\n"
         "Output ONLY ONE ```json ... ``` block:\n"
         "{\n"
         '  "verdict": "PASS" | "WARN" | "FAIL",\n'
         '  "ending_resolved": true,\n'
-        '  "summary": "Brief assessment in Vietnamese and English key points",\n'
+        '  "hook_payoff_chapter": 1,\n'
+        '  "scores": {\n'
+        '    "logic_continuity": 8,\n'
+        '    "hook_handoff": 9,\n'
+        '    "retention_cliffhangers": 8,\n'
+        '    "pacing_escalation": 8,\n'
+        '    "emotional_catharsis": 8,\n'
+        '    "overall": 8.2\n'
+        "  },\n"
+        '  "chapter_retention_scores": [\n'
+        '    {"chapter": 1, "score_5": 4.5, "cliffhanger_type": "REVEAL_DROP", "payoff_verified": true, "note": "..."}\n'
+        "  ],\n"
+        '  "fakeout_seams": [],\n'
+        '  "summary": "Concise Vietnamese + English key findings",\n'
         '  "issues": [\n'
-        '    {"severity": "high"|"medium"|"low", "chapter": "Ch N", "category": "...", "description": "..."}\n'
+        '    {"severity": "high"|"medium"|"low", "chapter": "Ch N", "category": "...", "evidence_quote": "...", "description": "...", "fix_instruction": "..."}\n'
         "  ]\n"
         "}\n\n"
         f"<OPENING>\n{opening_path.read_text(encoding='utf-8').strip() if opening_path.exists() else ''}\n</OPENING>\n\n"
         f"<HOOK>\n{hook_path.read_text(encoding='utf-8').strip() if hook_path.exists() else ''}\n</HOOK>\n\n"
-        f"<STORY_BIBLE>\n{bp_path.read_text(encoding='utf-8').strip() if bp_path.exists() else ''}\n</STORY_BIBLE>\n\n"
+        f"<STORY_BIBLE>\n{bp_txt}\n</STORY_BIBLE>\n\n"
         f"<ROLLING_FACTS>\n{facts_path.read_text(encoding='utf-8').strip() if facts_path.exists() else ''}\n</ROLLING_FACTS>\n\n"
-        f"<CHAPTER_WORD_COUNTS>\n{json.dumps(ch_summary, ensure_ascii=False)}\n</CHAPTER_WORD_COUNTS>\n\n"
-        f"<FINAL_ENDING_EXCERPT>\n{ending_excerpt}\n</FINAL_ENDING_EXCERPT>"
+        f"<DETERMINISTIC_CHECKS>\n{json.dumps(det_checks, ensure_ascii=False)}\n</DETERMINISTIC_CHECKS>\n\n"
+        f"<CHAPTER_SEAMS>\n{seams_txt}\n</CHAPTER_SEAMS>"
     )
 
-    model, effort = _resolve_step_model(cfg, "audit")
-    api_key = select_openai_api_keys(story_id)
+    def_model, def_effort = _resolve_step_model(cfg, "audit")
+    model = str(model_override or def_model)
+    effort = str(effort_override or def_effort)
+    api_key = _select_keys_with_override(model, story_id, key_index)
     _, raw_reply, raw_json = call_responses_api(
         api_key,
         cfg,
@@ -1429,6 +1951,7 @@ def _run_single_audit_pass(
     audit_obj = _extract_json_block(raw_reply)
     if not audit_obj:
         audit_obj = {"verdict": "WARN", "ending_resolved": None, "summary": raw_reply[:400], "issues": []}
+    audit_obj["deterministic_checks"] = det_checks
     return audit_obj, usage
 
 
@@ -1437,12 +1960,17 @@ def _rewrite_failed_chapters_from_audit(
     story_dir: Path,
     story_id: str,
     audit_obj: dict[str, Any],
+    *,
+    standalone_dir: bool = False,
+    model_override: str | None = None,
+    effort_override: str | None = None,
+    key_index: int | None = None,
 ) -> dict[str, Any]:
-    """Automatically rewrite only the specific chapters flagged in a FAIL audit, then re-assemble full_story.txt."""
+    """Automatically rewrite only the specific chapters flagged in a FAIL audit, preserving cliffhangers & POV."""
     oa_cfg = cfg.get("openai", {})
     val_cfg = cfg.get("validation", {})
-    ch_target_words = int(oa_cfg.get("novel_chapter_target_words") or 2500)
-    ch_min = int(val_cfg.get("chapter_min_words", 2200))
+    ch_target_words = int(oa_cfg.get("novel_chapter_target_words") or 2150)
+    ch_min = int(val_cfg.get("chapter_min_words", 2000))
     ch_max = int(val_cfg.get("chapter_max_words", 2800))
 
     chapters_dir = story_dir / "chapters"
@@ -1455,9 +1983,12 @@ def _rewrite_failed_chapters_from_audit(
     bp = json.loads(bp_path.read_text(encoding="utf-8")) if bp_path.exists() else {}
     title_line = str(bp.get("title") or (story_dir / "title.txt").read_text(encoding="utf-8").strip() or "UNTITLED STORY").strip().upper()
     bp_chapters = bp.get("chapters") or []
+    pov_lock = str(bp.get("pov_lock") or "Keep exact same POV as <HOOK>.").strip()
     bible_compact = json.dumps(
         {
             "title": title_line,
+            "pov_lock": pov_lock,
+            "macro_question": bp.get("macro_question", ""),
             "timeline": bp.get("timeline", []),
             "characters": bp.get("characters", []),
             "clues_and_rules": bp.get("clues_and_rules", []),
@@ -1492,8 +2023,10 @@ def _rewrite_failed_chapters_from_audit(
             if m_f:
                 facts_by_ch[int(m_f.group(1))] = ln.strip()
 
-    novel_model, novel_effort = _resolve_step_model(cfg, "novel")
-    api_key = select_openai_api_keys(story_id)
+    def_model, def_effort = _resolve_step_model(cfg, "novel")
+    novel_model = str(model_override or def_model)
+    novel_effort = str(effort_override or def_effort)
+    api_key = _select_keys_with_override(novel_model, story_id, key_index)
     hook_txt = (story_dir / "hook.txt").read_text(encoding="utf-8").strip() if (story_dir / "hook.txt").exists() else ""
 
     rewritten: list[int] = []
@@ -1515,7 +2048,7 @@ def _rewrite_failed_chapters_from_audit(
             prev_path = chapters_dir / f"chapter_{ch_num - 1:02d}.txt"
             if prev_path.exists():
                 prev_words = prev_path.read_text(encoding="utf-8").split()
-                prev_tail = " ".join(prev_words[-260:])
+                prev_tail = " ".join(prev_words[-220:])
             prev_facts = "\n".join(facts_by_ch[c] for c in sorted(facts_by_ch) if c < ch_num)
             prev_ctx = (
                 f"<FACTS_BEFORE_CH_{ch_num}>\n{prev_facts}\n</FACTS_BEFORE_CH_{ch_num}>\n\n"
@@ -1529,18 +2062,26 @@ def _rewrite_failed_chapters_from_audit(
                 next_head = " ".join(next_path.read_text(encoding="utf-8").split()[:220])
         next_ctx = f"\n\n<NEXT_CHAPTER_OPENING_FOR_CONTINUITY>\n{next_head}\n</NEXT_CHAPTER_OPENING_FOR_CONTINUITY>" if next_head else ""
 
-        plan_txt = json.dumps([c for c in bp_chapters if int(c.get("chapter", 0) or 0) == ch_num], ensure_ascii=False)
+        ch_plan = next((c for c in bp_chapters if int(c.get("chapter", 0) or 0) == ch_num), {})
+        plan_txt = json.dumps([ch_plan] if ch_plan else [], ensure_ascii=False)
+        cliff_beat = str(ch_plan.get("cliffhanger_beat") or "").strip()
         ending_rule = (
             "This is the FINAL chapter. Resolve ALL conflicts, villain accountability, and character fates completely "
             "before writing `THE END` as the final line inside the `text` block."
             if is_final
-            else "Do NOT write `THE END` yet; bridge naturally into <NEXT_CHAPTER_OPENING_FOR_CONTINUITY>."
+            else (
+                "Do NOT write `THE END` yet. End on a strong, concrete cliffhanger matching `cliffhanger_beat`"
+                + (f": {cliff_beat}" if cliff_beat else "")
+                + " that bridges cleanly into <NEXT_CHAPTER_OPENING_FOR_CONTINUITY> (NO fake-outs, NO sleepy endings, NO verbatim overlap)."
+            )
         )
 
         fix_prompt = (
-            f"Rewrite ONLY CHAPTER {ch_num} of the novel to fix ALL logic/continuity defects listed in <AUDIT_ISSUES_TO_FIX> "
+            f"Rewrite ONLY CHAPTER {ch_num} of the novel to fix ALL logic, continuity, and retention defects listed in <AUDIT_ISSUES_TO_FIX> "
             "while obeying <STORY_BIBLE> and <CHAPTER_PLAN> strictly.\n\n"
-            f"- Target approximately {ch_target_words} words (strictly aim for {ch_min}–{ch_max} words; never truncate).\n"
+            f"- POV LOCK: {pov_lock}\n"
+            f"- Target approximately {ch_target_words} words (strictly {ch_min}–{ch_max} words; HARD CEILING 2,700 words; never truncate).\n"
+            "- Maintain 45–70% dialogue lines and short readable paragraphs. NEVER copy-paste sentences from <PREVIOUS_CHAPTER_ENDING>.\n"
             "- Use exact single-line header: `CHAPTER N:ALL CAPS TITLE` (no `#`, no `*`, Arabic numerals, no space after colon).\n"
             f"- {ending_rule}\n\n"
             "OUTPUT FORMAT:\n"
@@ -1582,41 +2123,58 @@ def _rewrite_failed_chapters_from_audit(
     if rewritten:
         if facts_by_ch:
             facts_file.write_text("\n".join(facts_by_ch[c] for c in sorted(facts_by_ch)) + "\n", encoding="utf-8")
-        asm_cmd = [
-            sys.executable, str(SCRIPT_DIR / "pipeline_manager.py"),
-            "assemble-story", "--story-id", story_id, "--title", title_line, "--compact",
-        ]
-        subprocess.run(asm_cmd, capture_output=True, text=True, encoding="utf-8")
+        if standalone_dir:
+            _assemble_standalone_story(story_dir, title_line)
+        else:
+            asm_cmd = [
+                sys.executable, str(SCRIPT_DIR / "pipeline_manager.py"),
+                "assemble-story", "--story-id", story_id, "--title", title_line, "--compact",
+            ]
+            subprocess.run(asm_cmd, capture_output=True, text=True, encoding="utf-8")
 
     return {"applied": bool(rewritten), "rewritten_chapters": rewritten, "usages": fix_usages}
 
 
 def cmd_audit_novel(args: argparse.Namespace) -> int:
     cfg = pm.load_config()
-    runs_dir = pm.get_runs_dir(cfg)
-    story_dir = pm.resolve_story_dir(cfg, runs_dir, args.story_id)
+    story_dir = _resolve_target_story_dir(cfg, args)
+    story_label = getattr(args, "story_id", None) or story_dir.name
+    standalone_dir = bool(getattr(args, "story_dir", None))
     full_path = story_dir / "full_story.txt"
 
     if not full_path.exists():
         print(json.dumps({"ok": False, "error": f"Missing {full_path}"}))
         return 1
 
-    model, effort = _resolve_step_model(cfg, "audit")
-    audit_obj, usage = _run_single_audit_pass(cfg, story_dir, args.story_id)
+    def_model, def_effort = _resolve_step_model(cfg, "audit")
+    model = str(getattr(args, "model", None) or def_model)
+    effort = str(getattr(args, "effort", None) or def_effort)
+    key_idx = getattr(args, "key_index", None)
+    audit_obj, usage = _run_single_audit_pass(
+        cfg, story_dir, story_label,
+        model_override=model, effort_override=effort, key_index=key_idx,
+    )
     auto_fix_info: dict[str, Any] = {"applied": False}
 
     verdict = str(audit_obj.get("verdict") or "").upper()
     if getattr(args, "auto_fix", False) and (verdict == "FAIL" or audit_obj.get("ending_resolved") is False):
         initial_audit = dict(audit_obj)
-        auto_fix_info = _rewrite_failed_chapters_from_audit(cfg, story_dir, args.story_id, audit_obj)
+        auto_fix_info = _rewrite_failed_chapters_from_audit(
+            cfg, story_dir, story_label, audit_obj,
+            standalone_dir=standalone_dir,
+            key_index=key_idx,
+        )
         if auto_fix_info.get("applied"):
-            audit_obj, re_usage = _run_single_audit_pass(cfg, story_dir, args.story_id)
+            audit_obj, re_usage = _run_single_audit_pass(
+                cfg, story_dir, story_label,
+                model_override=model, effort_override=effort, key_index=key_idx,
+            )
             auto_fix_info["initial_audit"] = initial_audit
             auto_fix_info["reaudit_usage"] = re_usage
 
     audit_payload = {
         "ok": True,
-        "story_id": args.story_id,
+        "story_id": story_label,
         "model": model,
         "reasoning_effort": effort,
         "audit": audit_obj,
@@ -2014,17 +2572,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--mode", choices=["15s", "20s"], default=None)
     p_s.set_defaults(func=cmd_generate_scripts)
 
-    p_bp = sub.add_parser("generate-blueprint", help="Create Story Bible and 7-8 chapter Blueprint")
-    p_bp.add_argument("--story-id", required=True)
+    p_bp = sub.add_parser("generate-blueprint", help="Create Story Bible and 6-10 chapter Blueprint")
+    p_bp.add_argument("--story-id", default=None)
+    p_bp.add_argument("--story-dir", default=None, help="Direct folder path for isolated A/B runs (no manifest changes)")
+    p_bp.add_argument("--model", default=None, help="Optional model override (e.g. claude-sonnet-5-5 or gpt-6.3-astra)")
+    p_bp.add_argument("--effort", default=None, help="Optional reasoning effort override")
+    p_bp.add_argument("--key-index", type=int, default=None, help="Pin to a single API key index in model pool")
     p_bp.set_defaults(func=cmd_generate_blueprint)
 
     p_n = sub.add_parser("generate-novel", help="Generate full novel using Story Bible and Rolling Facts")
-    p_n.add_argument("--story-id", required=True)
+    p_n.add_argument("--story-id", default=None)
+    p_n.add_argument("--story-dir", default=None, help="Direct folder path for isolated A/B runs (no manifest changes)")
+    p_n.add_argument("--model", default=None, help="Optional model override (e.g. claude-sonnet-5-5 or gpt-6.3-astra)")
+    p_n.add_argument("--effort", default=None, help="Optional reasoning effort override")
+    p_n.add_argument("--key-index", type=int, default=None, help="Pin to a single API key index in model pool")
     p_n.add_argument("--resume", action="store_true", help="Skip already-generated valid chapters instead of wiping chapters/")
     p_n.set_defaults(func=cmd_generate_novel)
 
-    p_aud = sub.add_parser("audit-novel", help="Run logic and continuity audit on generated novel")
-    p_aud.add_argument("--story-id", required=True)
+    p_aud = sub.add_parser("audit-novel", help="Run 2-layer logic, continuity, and retention audit on generated novel")
+    p_aud.add_argument("--story-id", default=None)
+    p_aud.add_argument("--story-dir", default=None, help="Direct folder path for isolated A/B runs (no manifest changes)")
+    p_aud.add_argument("--model", default=None, help="Optional model override")
+    p_aud.add_argument("--effort", default=None, help="Optional reasoning effort override")
+    p_aud.add_argument("--key-index", type=int, default=None, help="Pin to a single API key index in model pool")
     p_aud.add_argument("--auto-fix", action="store_true", help="Automatically rewrite failing chapters when verdict is FAIL")
     p_aud.set_defaults(func=cmd_audit_novel)
 

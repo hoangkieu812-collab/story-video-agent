@@ -2342,7 +2342,10 @@ def execute_single_clip_task(
                 )
             )
             is_covert_clip = bool(tags_u_pre & {"COVERT_PA1", "COVERT_PA2"}) or is_script_covert
-            intense_ids_cfg = {f"{int(x):02d}" for x in (topai_cfg.get("intense_clip_indices") or ["01", "02", "03"])}
+            row_idx_str = str(st_pre.get("row_index") or "").strip()
+            row_intense_map = topai_cfg.get("row_intense_clip_indices") if isinstance(topai_cfg.get("row_intense_clip_indices"), dict) else {}
+            raw_intense_list = row_intense_map.get(row_idx_str) or topai_cfg.get("intense_clip_indices") or ["01", "02", "03"]
+            intense_ids_cfg = {f"{int(x):02d}" for x in raw_intense_list}
             is_intense_clip = (idx in intense_ids_cfg) and not is_covert_clip
             eff_display_name = (
                 f"{display_name}_intense"
@@ -2590,7 +2593,7 @@ def execute_single_clip_task(
                     })
                     tmp_video.unlink(missing_ok=True)
                     _log_ev(f"{prov_name} Auto-Heal ({heal_err}) → đẩy sang hàng đợi dự phòng.")
-                    return {"status": "infra_error", "provider": provider, "error": f"Auto-Heal: {heal_err}"}
+                    return {"status": "auto_heal_fail", "provider": provider, "error": f"Auto-Heal: {heal_err}"}
                 if bool(prov_cfg.get("frame0_fidelity_gate_enabled", True)):
                     f0_err, f0_metrics = _measure_frame0_fidelity(img_path, tmp_video)
                     if f0_err:
@@ -2620,23 +2623,25 @@ def execute_single_clip_task(
             tmp_video.unlink(missing_ok=True)
             err_s = str(exc)
             _log_ev(f"{prov_name} ({p_model}) lỗi{' [Pass 2]' if use_adjust_note else ''}: {err_s[:220]}")
-            should_cd = (
-                prov_mod.is_balance_or_plan_error(err_s)
-                if is_fm
-                else (not prov_mod.is_content_policy_error(err_s) and prov_mod.is_balance_or_rate_error(err_s) and "429" not in err_s)
-            )
-            if should_cd:
-                cd_sec = int(prov_cfg.get("cooldown_seconds", 600))
-                _mark_shared_server_cooldown(runs_dir, provider, None, err_s, cooldown_schedule_sec=[cd_sec])
+            if not is_fm:
+                if not prov_mod.is_content_policy_error(err_s) and prov_mod.is_balance_exhausted_error(err_s):
+                    return {"status": "quota_exhausted", "provider": provider, "error": err_s}
+                if prov_mod.is_content_policy_error(err_s) or is_prompt_or_image_rejection(err_s):
+                    return {"status": "policy_error", "provider": provider, "error": err_s}
+                if any(tok in err_s.lower() for tok in ("http 429", "rate limit", "concurrent", "luồng", "quá nhiều yêu cầu")):
+                    return {"status": "rate_limited", "provider": provider, "error": err_s}
+                return {"status": "infra_error", "provider": provider, "error": err_s}
+
+            # MuseFlows strict error classification (distinguish outage vs policy vs task failure)
+            if prov_mod.is_balance_or_plan_error(err_s):
                 return {"status": "provider_cooldown", "provider": provider, "error": err_s}
             if prov_mod.is_content_policy_error(err_s) or is_prompt_or_image_rejection(err_s):
                 return {"status": "policy_error", "provider": provider, "error": err_s}
-            if (is_fm and prov_mod.is_concurrent_limit_error(err_s)) or (
-                not is_fm
-                and any(tok in err_s.lower() for tok in ("http 429", "rate limit", "concurrent", "luồng", "quá nhiều yêu cầu"))
-            ):
+            if prov_mod.is_concurrent_limit_error(err_s):
                 return {"status": "rate_limited", "provider": provider, "error": err_s}
-            return {"status": "infra_error", "provider": provider, "error": err_s}
+            if prov_mod.is_task_terminal_failure(err_s):
+                return {"status": "task_failed", "provider": provider, "error": err_s}
+            return {"status": "server_unavailable", "provider": provider, "error": err_s}
 
     # === PROVIDER 2: TOPAI (weighted SV59/SV58/SV58HD primary load-balancing; SV62 K1 HD emergency only) ===
     if not topai_key_ring:
@@ -2760,7 +2765,7 @@ def execute_single_clip_task(
                     tmp_video.unlink(missing_ok=True)
                     _log_ev(f"TopAI {srv.upper()} Auto-Heal ({heal_err}).")
                     last_err = f"Auto-Heal ({srv.upper()}): {heal_err}"
-                    return {"status": "infra_error", "provider": "topai", "error": last_err}
+                    return {"status": "auto_heal_fail", "provider": "topai", "error": last_err}
                 if bool(tier.get("frame0_gate", False)):
                     f0_err, f0_metrics = _measure_frame0_fidelity(img_path, tmp_video)
                     if f0_err:
@@ -2769,10 +2774,9 @@ def execute_single_clip_task(
                             "status": "frame0_fail", "reason": f0_err, "elapsed_sec": elapsed_gen, **f0_metrics,
                         })
                         tmp_video.unlink(missing_ok=True)
-                        _log_ev(f"TopAI {srv.upper()} Frame-0 Gate ({f0_err}) → thử server tiếp theo.")
+                        _log_ev(f"TopAI {srv.upper()} Frame-0 Gate ({f0_err}) → trả kết quả (không thử SV58/SV62).")
                         last_err = f"Frame-0 Gate ({srv.upper()}): {f0_err}"
-                        saw_frame0_any = True
-                        continue
+                        return {"status": "frame0_drift", "provider": "topai", "error": last_err}
 
             q_info = {
                 "provider": "topai",

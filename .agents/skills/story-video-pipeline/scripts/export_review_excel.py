@@ -4,7 +4,7 @@ Build & maintain the master 2-tab Excel review workbook (EN + VI) at:
     G:\VIDEO AI\TONG_HOP_SCRIPT.xlsx
 
 Each story in G:\VIDEO AI is 1 row containing:
-    STT | Story ID | Row Sheet | Tên truyện | Tags | Video | Thư mục Video | CMS Link | Hook | Script 01 .. Script 10
+    STT | Story ID | STT Hook | Tên truyện | Tags | Video | Thư mục Video | CMS Link | Hook | Script 01 .. Script 10
 
 - Tab 1: 'EN - Bản gốc'
 - Tab 2: 'VI - Tiếng Việt' (cached per-story in DATA/review_vi.json so stories are never re-translated)
@@ -48,11 +48,11 @@ def _log(msg: str) -> None:
 def _get_openai_settings(cfg: dict[str, Any]) -> tuple[str, list[str], str]:
     oa = cfg.get("openai", {})
     base_url = str(oa.get("base_url") or "https://tuansieure.online/v1").rstrip("/")
+    model = str(oa.get("translate_model") or oa.get("novel_model") or oa.get("default_model") or "gpt-6.3-astra").strip()
     try:
-        keys = oac.load_openai_api_keys()
+        keys = oac.load_api_keys_for_model(model)
     except Exception:
         keys = []
-    model = str(oa.get("translate_model") or oa.get("novel_model") or oa.get("default_model") or "gpt-6.3-astra").strip()
     return base_url, keys, model
 
 
@@ -135,9 +135,20 @@ def discover_stories(base_dir: Path, story_ids: list[str] | None = None) -> list
         mp4_count = len(list(entry.glob("*.mp4")))
         cms_url = _extract_cms_url(entry, st)
 
+        # Sync Column C (STT Hook) with folder suffix <N>.<DDMMHHmm>-<hookSTT>-part 1/2
+        hook_stt: int | str = ""
+        m_hs = re.match(r"^\d+\.\d+-(\d+)-part\s*[12](?:-fix)?$", name, re.I)
+        if m_hs:
+            hook_stt = int(m_hs.group(1))
+        else:
+            raw_sn = str(st.get("sheet_number") or "").strip()
+            if raw_sn:
+                hook_stt = int(raw_sn) if raw_sn.isdigit() else raw_sn
+
         item = {
             "num": s_num,
             "story_id": sid,
+            "hook_stt": hook_stt,
             "row_index": st.get("row_index") or "",
             "title": title,
             "tags": tags_str,
@@ -269,7 +280,7 @@ def write_excel_workbook(stories: list[dict[str, Any]], vi_map: dict[str, dict[s
     headers = [
         "STT",
         "Story ID",
-        "Row Sheet",
+        "STT Hook",
         "Tên truyện",
         "Tags",
         "Video",
@@ -293,7 +304,7 @@ def write_excel_workbook(stories: list[dict[str, Any]], vi_map: dict[str, dict[s
     col_widths = {
         1: 8,   # STT
         2: 13,  # Story ID
-        3: 10,  # Row Sheet
+        3: 11,  # STT Hook
         4: 28,  # Title
         5: 22,  # Tags
         6: 9,   # Video
@@ -331,7 +342,7 @@ def write_excel_workbook(stories: list[dict[str, Any]], vi_map: dict[str, dict[s
         en_row = [
             stt_val,
             sid,
-            item["row_index"],
+            item["hook_stt"],
             _sanitize_excel_str(item["title"]),
             _sanitize_excel_str(item["tags"]),
             vid_label,
@@ -343,7 +354,7 @@ def write_excel_workbook(stories: list[dict[str, Any]], vi_map: dict[str, dict[s
         vi_row = [
             stt_val,
             sid,
-            item["row_index"],
+            item["hook_stt"],
             _sanitize_excel_str(vi.get("title") or item["title"]),
             _sanitize_excel_str(item["tags"]),
             vid_label,

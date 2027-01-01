@@ -15,6 +15,10 @@
   "openai_api_keys": [
     "YOUR_OPENAI_API_KEY_1"
   ],
+  "claude_api_key": "YOUR_CLAUDE_API_KEY",
+  "claude_api_keys": [
+    "YOUR_CLAUDE_API_KEY_1"
+  ],
   "cms_username": "YOUR_CMS_USERNAME",
   "cms_password": "YOUR_CMS_PASSWORD",
   "export_base_dir": ""

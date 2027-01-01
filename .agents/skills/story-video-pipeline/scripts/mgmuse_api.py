@@ -166,6 +166,41 @@ def is_mgmuse_enabled(cfg: dict[str, Any] | None = None) -> bool:
     return bool(load_mgmuse_api_keys())
 
 
+def is_balance_exhausted_error(err_msg: str) -> bool:
+    """Return True strictly for wallet/balance/quota depletion (excludes 429 rate/concurrency limits)."""
+    low = str(err_msg or "").lower()
+    if any(tok in low for tok in ("http 429", "rate limit", "concurrent", "luồng", "quá nhiều yêu cầu")):
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "http 402",
+            "insufficient",
+            "không đủ",
+            "hết token",
+            "hết tiền",
+            "balance",
+            "quota",
+            "credit",
+        )
+    )
+
+
+def get_wallet_vnd(api_key: str, base_url: str = DEFAULT_BASE_URL) -> float | None:
+    """Return remaining VND balance from /v1/me, or None if unreachable."""
+    data = check_wallet_balance(api_key, base_url=base_url)
+    if not isinstance(data, dict):
+        return None
+    for k in ("wallet_vnd", "balance_vnd", "actual_wallet_vnd", "wallet_balance_vnd"):
+        val = data.get(k)
+        if val is not None:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
 def is_balance_or_rate_error(err_msg: str) -> bool:
     """Return True for key-level insufficient balance, token exhaustion, or rate-limit errors."""
     low = err_msg.lower()

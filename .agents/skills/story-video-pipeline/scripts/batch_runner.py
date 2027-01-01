@@ -37,6 +37,7 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import flowsmuse_api  # noqa: E402
+import hook_classifier  # noqa: E402
 import image_gen  # noqa: E402
 import mgmuse_api  # noqa: E402
 import pipeline_manager as pm  # noqa: E402
@@ -131,6 +132,7 @@ class ClipTask:
     no_soften_on_policy: bool = False
     is_h3_priority: bool = False
     image_softened: bool = False
+    flowsmuse_task_retries: int = 0
     infra_retries: int = 0
     errors: list[str] = dataclasses.field(default_factory=list)
 
@@ -168,7 +170,30 @@ class GlobalVideoPool:
         self.topai_overflow_workers = max(0, int(topai_workers)) if self.topai_keys else 0
         self.h3_workers = max(0, int(cfg.get("batch", {}).get("h3_workers", 8))) if self.topai_keys else 0
         self.h3_emergency_fallback = bool(cfg.get("batch", {}).get("h3_emergency_fallback_after_muse_exhausted", True))
-        self.image_soften_retry_enabled = bool(cfg.get("batch", {}).get("image_soften_retry_on_policy", True))
+        self.image_soften_retry_enabled = bool(cfg.get("batch", {}).get("image_soften_retry_on_policy", False))
+        self.strict_flowsmuse_first_attempt = bool(cfg.get("batch", {}).get("strict_flowsmuse_first_attempt", True))
+        self.mgmuse_auto_disable = bool(cfg.get("batch", {}).get("mgmuse_auto_disable_on_exhausted", True))
+        self.flowsmuse_recovery_poll_sec = max(15, int(cfg.get("flowsmuse", {}).get("recovery_poll_interval_seconds", 60)))
+        self.flowsmuse_min_credits = int(cfg.get("flowsmuse", {}).get("min_credits_required", 10))
+        self.mgmuse_exhausted = False
+        self.flowsmuse_waiting_recovery = False
+        self.flowsmuse_consec_outage = 0
+        self.flowsmuse_probe_in_progress = False
+        self.flowsmuse_last_probe_at = 0.0
+
+        # Auto-disable MGMUSE immediately on startup if wallet balance is exhausted (< 200 VND)
+        if self.mgmuse_workers > 0 and self.mgmuse_auto_disable:
+            try:
+                mg_bal = mgmuse_api.get_wallet_vnd(
+                    self.mgmuse_keys[0],
+                    base_url=str(cfg.get("mgmuse", {}).get("base_url") or mgmuse_api.DEFAULT_BASE_URL),
+                )
+                if mg_bal is not None and mg_bal < 200.0:
+                    self.mgmuse_exhausted = True
+                    self.mgmuse_workers = 0
+                    _log(f"[VideoPool] MGMUSE wallet exhausted ({mg_bal:.0f} VND < 200 VND) -> permanently disabled (0 workers).")
+            except Exception:
+                pass
         # Even in economy mode (topai_workers=0), keep fallback-only threads to rescue cheap-tier failures
         fallback_only_cfg = max(2, int(cfg.get("batch", {}).get("topai_fallback_only_workers", 6)))
         self.topai_fallback_only_workers = (
@@ -247,14 +272,94 @@ class GlobalVideoPool:
             return self.topai_models_cache
 
     def _is_mgmuse_in_cooldown(self) -> bool:
-        if not self.mgmuse_keys or self.mgmuse_workers <= 0:
+        if self.mgmuse_exhausted or not self.mgmuse_keys or self.mgmuse_workers <= 0:
             return True
         return "mgmuse" in topai_api._load_shared_server_health(self.runs_dir)
 
     def _is_flowsmuse_in_cooldown(self) -> bool:
         if not self.flowsmuse_keys or self.flowsmuse_workers <= 0:
             return True
+        if self.flowsmuse_waiting_recovery:
+            return True
         return "flowsmuse" in topai_api._load_shared_server_health(self.runs_dir)
+
+    def _disable_mgmuse_locked(self, reason: str) -> None:
+        if not self.mgmuse_exhausted:
+            self.mgmuse_exhausted = True
+            self.mgmuse_workers = 0
+            while self.mgmuse_retry_q:
+                t = self.mgmuse_retry_q.popleft()
+                self.main_q.append(t)
+            _log(
+                f"[VideoPool] MGMUSE quota exhausted -> permanently disabled ({str(reason)[:160]}); "
+                "routing remaining clips to MuseFlows."
+            )
+
+    def _enter_flowsmuse_recovery_locked(self, reason: str) -> None:
+        if not self.flowsmuse_waiting_recovery:
+            self.flowsmuse_waiting_recovery = True
+            self.flowsmuse_last_probe_at = time.monotonic()
+            _log(
+                f"[VideoPool] MuseFlows unavailable ({str(reason)[:180]}). "
+                f"PAUSING non-H3 queue and waiting for MuseFlows to recover "
+                f"(probing every {self.flowsmuse_recovery_poll_sec}s)..."
+            )
+
+    def _clear_flowsmuse_shared_cooldown(self) -> None:
+        try:
+            topai_api._reset_shared_server_strikes(self.runs_dir, "flowsmuse")
+        except Exception:
+            pass
+        hp = self.runs_dir / "shared_server_health.json"
+        if hp.exists():
+            try:
+                data = json.loads(hp.read_text(encoding="utf-8"))
+                changed = False
+                for sect in ("cooldowns", "servers"):
+                    if isinstance(data.get(sect), dict) and "flowsmuse" in data[sect]:
+                        del data[sect]["flowsmuse"]
+                        changed = True
+                if "flowsmuse" in data:
+                    del data["flowsmuse"]
+                    changed = True
+                if changed:
+                    topai_api._save_state_atomic(hp, data)
+            except Exception:
+                pass
+
+    def _probe_flowsmuse_recovery(self) -> None:
+        fm_base = str(self.cfg.get("flowsmuse", {}).get("base_url") or flowsmuse_api.DEFAULT_BASE_URL)
+        ok = False
+        info = "no_key"
+        for k in self.flowsmuse_keys:
+            try:
+                ok, info = flowsmuse_api.is_healthy_and_funded(k, base_url=fm_base, min_credits=self.flowsmuse_min_credits)
+                if ok:
+                    break
+            except Exception as exc:
+                info = str(exc)[:120]
+        with self.cv:
+            self.flowsmuse_probe_in_progress = False
+            self.flowsmuse_last_probe_at = time.monotonic()
+            if ok:
+                self._clear_flowsmuse_shared_cooldown()
+                self.flowsmuse_waiting_recovery = False
+                self.flowsmuse_consec_outage = 0
+                _log(f"[VideoPool] MuseFlows RECOVERED ({info}) -> resuming generation!")
+                self.cv.notify_all()
+            else:
+                _log(f"[VideoPool] MuseFlows still unavailable ({info}); retrying probe in {self.flowsmuse_recovery_poll_sec}s...")
+
+    def _escalate_to_h3(self, task: ClipTask, provider: str) -> None:
+        if self.h3_emergency_fallback and self.h3_workers > 0 and not task.is_h3_priority:
+            task.is_h3_priority = True
+            task.infra_retries = 0
+            _log(f"[VideoPool] Final Emergency H3 SV33 Rescue: {task.story_id} #{task.idx} after Muse + prompt/image soften exhausted.")
+            with self.cv:
+                self.h3_q.append(task)
+                self.cv.notify_all()
+            return
+        self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
 
     def start(self) -> None:
         for i in range(self.mgmuse_workers):
@@ -309,9 +414,10 @@ class GlobalVideoPool:
             if (story_dir / "scripts" / f"script_{idx}.txt").exists() and (story_dir / "images" / f"frame_{idx}.png").exists():
                 pending.append(idx)
 
-        # Detect H3-priority rows (e.g. Row 72 / Hook #87 maid+blindfold) and sensitive-costume no-soften rows
+        # Detect H3-priority rows (e.g. Row 72 / Hook #87 maid+blindfold, Row 132 / Hook #151 caught-in-bed)
+        # and auto-detect caught-in-bed affair hooks / bare-shoulders-under-sheet Frame-0 prompts
         batch_cfg = self.cfg.get("batch", {})
-        h3_priority_rows = {int(x) for x in (batch_cfg.get("h3_priority_rows") or [72])}
+        h3_priority_rows = {int(x) for x in (batch_cfg.get("h3_priority_rows") or [72, 132])}
         is_h3_priority = False
         try:
             if int(st.get("row_index") or 0) in h3_priority_rows:
@@ -319,7 +425,7 @@ class GlobalVideoPool:
         except (TypeError, ValueError):
             pass
 
-        no_soften_rows = {int(x) for x in (batch_cfg.get("no_soften_policy_rows") or [72])}
+        no_soften_rows = {int(x) for x in (batch_cfg.get("no_soften_policy_rows") or [72, 132])}
         no_soften_kws = [
             str(k).strip().lower()
             for k in (batch_cfg.get("no_soften_policy_keywords") or ["blindfold", "french maid", "maid costume", "dressed as a maid"])
@@ -331,17 +437,40 @@ class GlobalVideoPool:
                 is_no_soften = True
         except (TypeError, ValueError):
             pass
-        if not is_no_soften and no_soften_kws:
-            probe_txt = f"{st.get('source_hook') or ''} {st.get('title') or ''}"
-            hook_f = story_dir / "hook.txt"
-            if hook_f.exists():
+        probe_txt = f"{st.get('source_hook') or ''} {st.get('title') or ''}"
+        for p_name in ("opening.txt", "hook.txt"):
+            pf = story_dir / p_name
+            if pf.exists():
                 try:
-                    probe_txt += " " + hook_f.read_text(encoding="utf-8", errors="ignore")[:1200]
+                    probe_txt += " " + pf.read_text(encoding="utf-8", errors="ignore")[:1200]
                 except Exception:
                     pass
-            probe_low = probe_txt.lower()
-            if any(kw in probe_low for kw in no_soften_kws):
+        probe_low = probe_txt.lower()
+        if not is_no_soften and no_soften_kws and any(kw in probe_low for kw in no_soften_kws):
+            is_no_soften = True
+
+        bed_auto = bool(batch_cfg.get("h3_priority_bed_affair_auto", True))
+        if bed_auto and not is_h3_priority:
+            if hook_classifier.is_caught_in_bed_affair_hook(probe_txt):
+                is_h3_priority = True
                 is_no_soften = True
+                _log(f"[VideoPool] Auto-routed {story_id} to H3 SV33 (caught-in-bed affair hook).")
+            else:
+                for ip_name in ("image_prompts.json", "topai_image_prompts.json"):
+                    ip_f = story_dir / "scripts" / ip_name
+                    if ip_f.exists():
+                        try:
+                            ip_data = json.loads(ip_f.read_text(encoding="utf-8"))
+                            if isinstance(ip_data, dict) and any(
+                                isinstance(v, str) and hook_classifier.is_bed_bare_shoulders_image_prompt(v)
+                                for v in ip_data.values()
+                            ):
+                                is_h3_priority = True
+                                is_no_soften = True
+                                _log(f"[VideoPool] Auto-routed {story_id} to H3 SV33 (bed+bare-shoulders Frame-0 in {ip_name}).")
+                                break
+                        except Exception:
+                            pass
 
         with self.cv:
             if story_id in self.enqueued_stories:
@@ -625,6 +754,7 @@ class GlobalVideoPool:
             if provider in ("mgmuse", "flowsmuse"):
                 with self.cv:
                     if provider == "flowsmuse":
+                        self.flowsmuse_consec_outage = 0
                         self.flowsmuse_ok_streak += 1
                         if self.flowsmuse_ok_streak >= 5 and self.flowsmuse_effective_cap < self.flowsmuse_workers:
                             self.flowsmuse_effective_cap += 1
@@ -643,169 +773,140 @@ class GlobalVideoPool:
             task.errors.append(f"{provider}[p{task.pass_idx}]: {err[:160]}")
 
         has_topai = bool(self.topai_keys) and (self.topai_overflow_workers + self.topai_fallback_only_workers) > 0
-        has_mgmuse = not self._is_mgmuse_in_cooldown()
-        has_flowsmuse = not self._is_flowsmuse_in_cooldown()
+        has_flowsmuse_cfg = bool(self.flowsmuse_keys) and self.flowsmuse_workers > 0
 
-        def _enqueue_cheap_locked(t: ClipTask, pref: str | None = None) -> bool:
-            """Route task to an eligible cheap tier (mgmuse / flowsmuse), honoring frame0 blocks and tried flags."""
-            order = ["flowsmuse", "mgmuse"] if pref == "flowsmuse" else ["mgmuse", "flowsmuse"]
-            for p in order:
-                if p == "mgmuse" and has_mgmuse and not t.tried_mgmuse and not t.mgmuse_frame0_blocked:
-                    (self.mgmuse_retry_q if t.pass_idx > 0 or t.tried_flowsmuse or t.tried_topai else self.main_q).append(t)
-                    return True
-                if p == "flowsmuse" and has_flowsmuse and not t.tried_flowsmuse and not t.flowsmuse_frame0_blocked:
-                    self.flowsmuse_retry_q.append(t)
-                    return True
-            return False
-
-        # 3-tier routing (MGMUSE 170d <-> MuseFlows ~160-187d -> TopAI SV59 304d / SV62 K1):
-        #   - Pass 0 (original): cheap tiers first; Frame-0 drift skips directly to TopAI First-Frame Lock.
-        #   - Pure infra_error: retry at Pass 0 (up to 2 extra rounds) without appending PROMPT_ADJUST_NOTE.
-        #   - Pass 1 (PROMPT_ADJUST_NOTE): ONLY when an actual policy_error happened.
-        if provider in ("mgmuse", "flowsmuse"):
-            is_fm = provider == "flowsmuse"
-            peer_pref = "mgmuse" if is_fm else "flowsmuse"
-            if status == "provider_cooldown":
+        # =====================================================================
+        # STREAMLINED 3-STEP FALLBACK:
+        #   Step 1: MuseFlows (Priority 1; wait on outage if strict_flowsmuse_first_attempt)
+        #           (MGMUSE drains remaining quota on main_q only; never used for fallback retry)
+        #   Step 2: TopAI SV59 ONLY (SV62 emergency_only if SV59 down)
+        #   Step 3: MiniMax H3 SV33 (100% rescue; NO Image Soften, NO SV58/SV58-HD)
+        # =====================================================================
+        if provider == "mgmuse":
+            if status in ("quota_exhausted", "provider_cooldown"):
                 with self.cv:
-                    if _enqueue_cheap_locked(task, pref=peer_pref):
-                        pass
-                    elif has_topai:
-                        self.topai_q.append(task)
-                    else:
-                        self.main_q.append(task)
+                    self._disable_mgmuse_locked(err)
+                    self.main_q.append(task)
                     self.cv.notify_all()
                 return
-
             if status == "rate_limited":
-                prov_name = "MuseFlows" if is_fm else "MGMUSE"
                 with self.cv:
-                    self.main_q.append(task)
-                    if is_fm:
-                        old_cap = self.flowsmuse_effective_cap
-                        drop = max(2, int(old_cap * 0.2))
-                        new_cap = max(self.flowsmuse_cap_floor, old_cap - drop)
-                        self.flowsmuse_effective_cap = new_cap
-                        self.flowsmuse_ok_streak = 0
-                        self.flowsmuse_throttle_until = max(self.flowsmuse_throttle_until, time.monotonic() + 12.0)
-                    else:
+                    if not self.mgmuse_exhausted:
+                        self.main_q.append(task)
                         old_cap = self.mgmuse_effective_cap
                         drop = max(2, int(old_cap * 0.2))
                         new_cap = max(self.mgmuse_cap_floor, old_cap - drop)
                         self.mgmuse_effective_cap = new_cap
                         self.mgmuse_ok_streak = 0
                         self.mgmuse_throttle_until = max(self.mgmuse_throttle_until, time.monotonic() + 12.0)
+                        _log(
+                            f"[VideoPool] MGMUSE rate-limited -> adaptive cap {old_cap}->{new_cap}, "
+                            f"pause 12s (re-queued {task.story_id} #{task.idx})"
+                        )
+                    else:
+                        self.main_q.append(task)
+                    self.cv.notify_all()
+                return
+
+            # Never retry MGMUSE after any failure (5.9% rescue rate).
+            task.tried_mgmuse = True
+            if status == "policy_error":
+                task.saw_mgmuse_policy = True
+            elif status == "frame0_drift":
+                task.mgmuse_frame0_blocked = True
+            with self.cv:
+                if has_flowsmuse_cfg and not task.tried_flowsmuse:
+                    self.flowsmuse_retry_q.append(task)
+                    self.cv.notify_all()
+                    return
+                if has_topai:
+                    self.topai_q.append(task)
+                    self.cv.notify_all()
+                    return
+            self._escalate_to_h3(task, provider)
+            return
+
+        if provider == "flowsmuse":
+            if status in ("provider_cooldown", "server_unavailable"):
+                err_low = err.lower()
+                hard_outage = (
+                    status == "provider_cooldown"
+                    or any(tok in err_low for tok in ("http 50", "connection", "timed out", "stalled", "unreachable", "sslerror", "read timed"))
+                )
+                with self.cv:
+                    self.flowsmuse_consec_outage += 1
+                    self.flowsmuse_retry_q.append(task)
+                    if hard_outage or self.flowsmuse_consec_outage >= 3:
+                        self._enter_flowsmuse_recovery_locked(err)
+                    self.cv.notify_all()
+                if not hard_outage and not self.flowsmuse_waiting_recovery:
+                    time.sleep(10.0)
+                return
+
+            if status == "rate_limited":
+                with self.cv:
+                    self.flowsmuse_retry_q.append(task)
+                    old_cap = self.flowsmuse_effective_cap
+                    drop = max(2, int(old_cap * 0.2))
+                    new_cap = max(self.flowsmuse_cap_floor, old_cap - drop)
+                    self.flowsmuse_effective_cap = new_cap
+                    self.flowsmuse_ok_streak = 0
+                    self.flowsmuse_throttle_until = max(self.flowsmuse_throttle_until, time.monotonic() + 12.0)
                     self.cv.notify_all()
                 _log(
-                    f"[VideoPool] {prov_name} rate-limited -> adaptive cap {old_cap}->{new_cap}, "
+                    f"[VideoPool] MuseFlows rate-limited -> adaptive cap {old_cap}->{new_cap}, "
                     f"pause 12s (re-queued {task.story_id} #{task.idx})"
                 )
                 return
 
-            if is_fm:
-                task.tried_flowsmuse = True
-                if status == "policy_error":
-                    task.saw_flowsmuse_policy = True
-                elif status == "frame0_drift":
-                    task.flowsmuse_frame0_blocked = True
-            else:
-                task.tried_mgmuse = True
-                if status == "policy_error":
-                    task.saw_mgmuse_policy = True
-                elif status == "frame0_drift":
-                    task.mgmuse_frame0_blocked = True
-
-            # Frame-0 drift goes directly to TopAI First-Frame Lock if available
-            if status == "frame0_drift" and not task.tried_topai and has_topai:
+            if status == "task_failed":
                 with self.cv:
-                    self.topai_q.append(task)
-                    self.cv.notify_all()
-                return
-
-            stop_no_soften_msg: str | None = None
-            with self.cv:
-                if _enqueue_cheap_locked(task, pref=peer_pref):
-                    self.cv.notify_all()
-                    return
-                if not task.tried_topai and has_topai:
-                    self.topai_q.append(task)
-                    self.cv.notify_all()
-                    return
-
-                if task.pass_idx == 0:
-                    if task.saw_mgmuse_policy or task.saw_flowsmuse_policy or task.saw_topai_policy:
-                        if task.no_soften_on_policy:
-                            # Do NOT soften prompt for high-CTR sensitive-costume hooks (e.g. Row 72); stop and flag in QA
-                            stop_no_soften_msg = (
-                                "[NO_SOFTEN_POLICY_STOP] All video models rejected original prompt under safety policy; "
-                                "stopped without softening for morning QA review. " + " | ".join(task.errors)
-                            )
-                            self.cv.notify_all()
-                        else:
-                            # Pass 1: prioritize TopAI SV59 FIRST (proven highest safety bypass & First-Frame Lock rate)
-                            task.pass_idx = 1
-                            task.tried_mgmuse = task.mgmuse_frame0_blocked
-                            task.tried_flowsmuse = task.flowsmuse_frame0_blocked
-                            task.tried_topai = False
-                            if has_topai:
-                                self.topai_q.append(task)
-                            else:
-                                _enqueue_cheap_locked(task, pref=provider)
-                            self.cv.notify_all()
-                            return
-                    elif task.infra_retries < 2:
-                        task.infra_retries += 1
-                        task.tried_mgmuse = task.mgmuse_frame0_blocked
-                        task.tried_flowsmuse = task.flowsmuse_frame0_blocked
-                        task.tried_topai = False
-                        if not _enqueue_cheap_locked(task, pref="mgmuse") and has_topai:
-                            self.topai_q.append(task)
+                    self.flowsmuse_consec_outage = 0
+                if task.flowsmuse_task_retries < 1:
+                    task.flowsmuse_task_retries += 1
+                    with self.cv:
+                        self.flowsmuse_retry_q.append(task)
                         self.cv.notify_all()
-                        return
-            if stop_no_soften_msg is not None:
-                self._mark_clip_terminal(
-                    task,
-                    succeeded=False,
-                    provider=provider,
-                    err_msg=stop_no_soften_msg,
-                    status_override="stopped_policy_no_soften",
-                )
+                    return
+                task.tried_flowsmuse = True
+                if has_topai:
+                    with self.cv:
+                        self.topai_q.append(task)
+                        self.cv.notify_all()
+                    return
+                self._escalate_to_h3(task, provider)
                 return
-            if self._try_soften_frame0_image(task):
-                return
-            if self.h3_emergency_fallback and self.h3_workers > 0 and not task.is_h3_priority:
-                task.is_h3_priority = True
-                task.infra_retries = 0
-                _log(f"[VideoPool] Final Emergency H3 SV33 Rescue: {task.story_id} #{task.idx} after Muse + prompt/image soften exhausted.")
+
+            # frame0_drift / auto_heal_fail / policy_error / other -> Step 2 (TopAI SV59) directly!
+            with self.cv:
+                self.flowsmuse_consec_outage = 0
+            task.tried_flowsmuse = True
+            if status == "policy_error":
+                task.saw_flowsmuse_policy = True
+            elif status == "frame0_drift":
+                task.flowsmuse_frame0_blocked = True
+            if has_topai:
                 with self.cv:
-                    self.h3_q.append(task)
+                    self.topai_q.append(task)
                     self.cv.notify_all()
                 return
-            self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
+            self._escalate_to_h3(task, provider)
             return
 
-        # provider == "topai"
+        # provider == "topai" (Step 2 = SV59 only, SV62 emergency_only if SV59 down)
         if status == "provider_cooldown":
             with self.cv:
-                if not _enqueue_cheap_locked(task, pref="mgmuse"):
-                    self.topai_q.append(task)
+                self.topai_q.append(task)
                 self.cv.notify_all()
             return
 
         task.tried_topai = True
         if status == "policy_error":
             task.saw_topai_policy = True
-
-        if task.pass_idx == 0:
-            # Always try any untried cheap tiers (MGMUSE / MuseFlows) at Pass 0 before giving up or entering Pass 1
-            with self.cv:
-                if _enqueue_cheap_locked(task, pref="mgmuse"):
-                    self.cv.notify_all()
-                    return
-
-            if task.saw_topai_policy or task.saw_mgmuse_policy or task.saw_flowsmuse_policy:
+            if task.pass_idx == 0:
                 if task.no_soften_on_policy:
                     stop_msg = (
-                        "[NO_SOFTEN_POLICY_STOP] All video models rejected original prompt under safety policy; "
+                        "[NO_SOFTEN_POLICY_STOP] Video models rejected original prompt under safety policy; "
                         "stopped without softening for morning QA review. " + " | ".join(task.errors)
                     )
                     self._mark_clip_terminal(
@@ -816,61 +917,30 @@ class GlobalVideoPool:
                         status_override="stopped_policy_no_soften",
                     )
                     return
-                # Pass 1: prioritize TopAI SV59 FIRST (proven highest safety bypass & First-Frame Lock rate)
+                # Max 1 PROMPT_ADJUST_NOTE retry on SV59
                 task.pass_idx = 1
-                task.tried_mgmuse = task.mgmuse_frame0_blocked
-                task.tried_flowsmuse = task.flowsmuse_frame0_blocked
                 task.tried_topai = False
                 with self.cv:
-                    if has_topai:
-                        self.topai_q.append(task)
-                    else:
-                        _enqueue_cheap_locked(task, pref="mgmuse")
+                    self.topai_q.append(task)
                     self.cv.notify_all()
                 return
-
-            if task.infra_retries < 2:
-                task.infra_retries += 1
-                task.tried_topai = False
-                task.tried_mgmuse = task.mgmuse_frame0_blocked
-                task.tried_flowsmuse = task.flowsmuse_frame0_blocked
-                with self.cv:
-                    if task.mgmuse_frame0_blocked and task.flowsmuse_frame0_blocked:
-                        self.topai_q.append(task)
-                    elif not _enqueue_cheap_locked(task, pref="mgmuse"):
-                        self.topai_q.append(task)
-                    self.cv.notify_all()
-                return
-
-            if self._try_soften_frame0_image(task):
-                return
-            if self.h3_emergency_fallback and self.h3_workers > 0 and not task.is_h3_priority:
-                task.is_h3_priority = True
-                task.infra_retries = 0
-                _log(f"[VideoPool] Final Emergency H3 SV33 Rescue: {task.story_id} #{task.idx} after Muse + prompt/image soften exhausted.")
-                with self.cv:
-                    self.h3_q.append(task)
-                    self.cv.notify_all()
-                return
-            self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
+            self._escalate_to_h3(task, provider)
             return
 
-        # pass_idx == 1 on TopAI failed -> fallback to cheap tiers (MGMUSE / MuseFlows) if not frame0-blocked
-        with self.cv:
-            if _enqueue_cheap_locked(task, pref="mgmuse"):
-                self.cv.notify_all()
-                return
-        if self._try_soften_frame0_image(task):
+        if status in ("frame0_drift", "auto_heal_fail"):
+            # NO Muse retries, NO Image Soften -> straight to Step 3 (H3 SV33)
+            self._escalate_to_h3(task, provider)
             return
-        if self.h3_emergency_fallback and self.h3_workers > 0 and not task.is_h3_priority:
-            task.is_h3_priority = True
-            task.infra_retries = 0
-            _log(f"[VideoPool] Final Emergency H3 SV33 Rescue: {task.story_id} #{task.idx} after Muse + prompt/image soften exhausted.")
+
+        # Pure infra_error: 1 retry on SV59, then straight to H3 SV33
+        if task.infra_retries < 1:
+            task.infra_retries += 1
+            task.tried_topai = False
             with self.cv:
-                self.h3_q.append(task)
+                self.topai_q.append(task)
                 self.cv.notify_all()
             return
-        self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
+        self._escalate_to_h3(task, provider)
 
     def _cheap_worker_loop(self, provider: str, worker_id: int) -> None:
         is_fm = provider == "flowsmuse"
@@ -894,6 +964,23 @@ class GlobalVideoPool:
                         return
                     if self._all_work_finished_locked():
                         return
+                    if not is_fm and self.mgmuse_exhausted:
+                        return
+                    if not is_fm and self.strict_flowsmuse_first_attempt and self.flowsmuse_waiting_recovery:
+                        self.cv.wait(timeout=10.0)
+                        continue
+                    if is_fm and (self.flowsmuse_waiting_recovery or self._is_flowsmuse_in_cooldown()):
+                        should_probe = False
+                        now_p = time.monotonic()
+                        if not self.flowsmuse_probe_in_progress and (now_p - self.flowsmuse_last_probe_at) >= self.flowsmuse_recovery_poll_sec:
+                            self.flowsmuse_probe_in_progress = True
+                            should_probe = True
+                        if should_probe:
+                            # Release self.cv before HTTP probe
+                            task = None
+                            break
+                        self.cv.wait(timeout=10.0)
+                        continue
                     if is_cd():
                         self.cv.wait(timeout=15.0)
                         continue
@@ -922,11 +1009,19 @@ class GlobalVideoPool:
                         task = self.main_q.popleft()
                         break
                     self.cv.wait(timeout=2.0)
-                self.in_flight += 1
-                if is_fm:
-                    self.flowsmuse_active += 1
+                if task is None:
+                    # Probe path (cv lock released immediately after this block)
+                    pass
                 else:
-                    self.mgmuse_active += 1
+                    self.in_flight += 1
+                    if is_fm:
+                        self.flowsmuse_active += 1
+                    else:
+                        self.mgmuse_active += 1
+
+            if task is None:
+                self._probe_flowsmuse_recovery()
+                continue
 
             try:
                 res = topai_api.execute_single_clip_task(
@@ -980,6 +1075,10 @@ class GlobalVideoPool:
                     if self.topai_q:
                         task = self.topai_q.popleft()
                         break
+                    # Strict MuseFlows first-attempt wait gate: never pull untested clips from main_q/retry_q onto TopAI!
+                    if self.strict_flowsmuse_first_attempt and self.flowsmuse_workers > 0:
+                        self.cv.wait(timeout=2.0)
+                        continue
                     # Hybrid overflow: pull from main_q ONLY when main_q exceeds cheap active worker capacity
                     # (tail-conservation guard keeps the last <= cheap_cap clips on MGMUSE/MuseFlows ~160-187d)
                     cheap_cap = (

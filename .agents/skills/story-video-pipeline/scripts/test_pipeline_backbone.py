@@ -54,10 +54,23 @@ def test_2_config_and_tag_rules_integrity() -> None:
     val = cfg.get("validation", {})
 
     check(72 in (batch.get("h3_priority_rows") or []), "row 72 in batch.h3_priority_rows")
+    check(132 in (batch.get("h3_priority_rows") or []), "row 132 in batch.h3_priority_rows")
     check(batch.get("h3_emergency_fallback_after_muse_exhausted") is True, "h3_emergency_fallback_after_muse_exhausted == True")
-    check(batch.get("image_soften_retry_on_policy") is True, "image_soften_retry_on_policy == True")
+    check(batch.get("image_soften_retry_on_policy") is False, "image_soften_retry_on_policy == False")
+    check(batch.get("strict_flowsmuse_first_attempt") is True, "strict_flowsmuse_first_attempt == True")
+    mode15 = (topai.get("modes") or {}).get("15s", {})
+    chain_ids = [str(m.get("model") or "") for m in (mode15.get("model_chain") or [])]
+    check(mode15.get("load_balance_primary_tiers") == 1, "topai.modes.15s.load_balance_primary_tiers == 1")
+    check(mode15.get("cross_model_fallback_before_prompt_adjust") is False, "topai.modes.15s.cross_model_fallback_before_prompt_adjust == False")
+    check("muse-video-8" in chain_ids, "topai.modes.15s.model_chain includes muse-video-8 (SV59)")
+    check("muse-video-7" not in chain_ids and "muse-video-hd" not in chain_ids, "SV58 / SV58-HD removed from model_chain")
     check(topai.get("auto_bgm_mix") is True, "topai.auto_bgm_mix == True")
     check(topai.get("intense_clip_indices") == ["01", "02", "03"], "topai.intense_clip_indices == ['01','02','03']")
+    row_int = topai.get("row_intense_clip_indices") or {}
+    check(row_int.get("120") == ["01", "02", "03", "06", "07", "08", "09", "10"], "topai.row_intense_clip_indices['120'] locked for 5 PA A + 5 PA C intense")
+    check((CUSTOM_DIR / "row_120.md").exists(), "custom_hooks/row_120.md exists")
+    excel_txt = (SCRIPT_DIR / "export_review_excel.py").read_text(encoding="utf-8")
+    check('"STT Hook"' in excel_txt and '"Row Sheet"' not in excel_txt, "export_review_excel.py uses 'STT Hook' for Column C")
     check(val.get("require_identical_cliffhanger") is False, "validation.require_identical_cliffhanger == False")
 
     tag_rules = json.loads((REFS_DIR / "hook_tag_rules.json").read_text(encoding="utf-8"))
@@ -181,12 +194,30 @@ def test_5_hook_classifier_benchmarks() -> None:
     r220 = hook_classifier.classify_hook(h220, row_index=173)
     check("COVERT_PA1" in r220["recommended_tags"] and "PHONE_CALL" in r220["recommended_tags"], "Classifier detects COVERT_PA1 + PHONE_CALL on #220")
 
+    # Benchmark F: #151 / Row 132 (caught in bed with lover -> RISK_CAUGHT_IN_BED_H3)
+    h151 = "I always thought my husband was too weak for intimacy. When he came home early and found me lying in bed with another man, I smirked."
+    r151 = hook_classifier.classify_hook(h151, row_index=132)
+    check("RISK_CAUGHT_IN_BED_H3" in r151["risks"], "Classifier flags RISK_CAUGHT_IN_BED_H3 on #151")
+    check(hook_classifier.is_bed_bare_shoulders_image_prompt("seated under a sheet beside Ryan; both have bare shoulders visible."), "Detects bed+bare-shoulders Frame-0 image prompt")
+
+    # Negative Benchmark G: figurative 'sleeping with' hooks must NOT trigger RISK_CAUGHT_IN_BED_H3
+    neg_hooks = [
+        ("hook_9", "My wife thought she had already hung up when I heard her giggle and say to another man, That fool has no idea I'm sleeping with you."),
+        ("hook_97", "I apologized and spent months sleeping with my back to her."),
+        ("hook_163", "I'm not sleeping with you until you apologize to him, my wife announced loudly in the middle of the party."),
+        ("hook_21", "I didn't think I was doing anything wrong by sleeping with a few other men just to gain experience."),
+    ]
+    for label, txt in neg_hooks:
+        check(not hook_classifier.is_caught_in_bed_affair_hook(txt), f"Negative check: {label} does NOT trigger RISK_CAUGHT_IN_BED_H3")
+
 
 def test_6_batch_runner_h3_fallback_wiring() -> None:
-    print("\n6. batch_runner.py & topai_api.py fallback chain verification")
+    print("\n6. batch_runner.py & topai_api.py streamlined 3-step fallback wiring")
     br_txt = (SCRIPT_DIR / "batch_runner.py").read_text(encoding="utf-8")
-    h3_blocks = len(re.findall(r"Final Emergency H3 SV33 Rescue", br_txt))
-    check(h3_blocks == 3, f"All 3 terminal Muse failure paths escalate to H3 SV33 (found {h3_blocks}/3)")
+    check("def _escalate_to_h3" in br_txt and br_txt.count("self._escalate_to_h3(") >= 4, "batch_runner.py routes terminal Muse/TopAI failures through _escalate_to_h3")
+    check("strict_flowsmuse_first_attempt" in br_txt, "batch_runner.py enforces strict_flowsmuse_first_attempt wait gate")
+    check("mgmuse_exhausted" in br_txt and "_disable_mgmuse_locked" in br_txt, "batch_runner.py auto-disables MGMUSE on quota exhaustion")
+    check("flowsmuse_waiting_recovery" in br_txt and "_probe_flowsmuse_recovery" in br_txt, "batch_runner.py probes MuseFlows recovery and pauses queue")
     ta_txt = (SCRIPT_DIR / "topai_api.py").read_text(encoding="utf-8")
     check('"768x1344"' in ta_txt, "topai_api.py _quick_auto_heal_check accepts H3 SV33 768x1344 resolution")
     check('provider == "h3_sv33"' in ta_txt, "topai_api.py supports provider='h3_sv33'")
