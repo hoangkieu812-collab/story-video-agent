@@ -1445,6 +1445,54 @@ def _validate_chapter_completeness(
     return issues
 
 
+def _check_story_token_budget(cfg: dict[str, Any], story_dir: Path) -> dict[str, Any]:
+    """Circuit breaker: compute estimated billed tokens (in + 3*out) and detect runaway token spikes."""
+    cb_cfg = cfg.get("circuit_breakers", {}) or {}
+    enabled = bool(cb_cfg.get("enabled", True))
+    max_story_billed = int(cb_cfg.get("max_billed_tokens_per_story", 300000) or 300000)
+    max_single_out = int(cb_cfg.get("max_single_call_output_tokens", 18000) or 18000)
+
+    usage_path = story_dir / "api_usage.json"
+    calls: list[dict[str, Any]] = []
+    if usage_path.exists():
+        try:
+            raw = json.loads(usage_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                calls = raw
+        except Exception:
+            calls = []
+
+    in_sum = sum(int(c.get("input_tokens") or 0) for c in calls)
+    out_sum = sum(int(c.get("output_tokens") or 0) for c in calls)
+    billed_est = in_sum + 3 * out_sum
+    max_call_out = max((int(c.get("output_tokens") or 0) for c in calls), default=0)
+    story_tripped = enabled and billed_est > max_story_billed
+    call_tripped = enabled and max_call_out > max_single_out
+    tripped = story_tripped or call_tripped
+    reason = ""
+    if story_tripped:
+        reason = f"billed_est={billed_est} > limit={max_story_billed}"
+    elif call_tripped:
+        reason = f"single_call_output={max_call_out} > limit={max_single_out}"
+
+    if tripped:
+        print(f"[CIRCUIT BREAKER][TOKEN_SPIKE] {story_dir.name}: {reason}", file=sys.stderr, flush=True)
+
+    return {
+        "enabled": enabled,
+        "tripped": tripped,
+        "story_tripped": story_tripped,
+        "call_tripped": call_tripped,
+        "estimated_billed_tokens": billed_est,
+        "input_tokens": in_sum,
+        "output_tokens": out_sum,
+        "max_single_call_output_tokens": max_call_out,
+        "limit_billed_tokens": max_story_billed,
+        "limit_single_call_output_tokens": max_single_out,
+        "reason": reason,
+    }
+
+
 def cmd_generate_novel(args: argparse.Namespace) -> int:
     cfg = pm.load_config()
     oa_cfg = cfg.get("openai", {})
@@ -1526,6 +1574,20 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
     bp_by_num = {int(c.get("chapter", 0) or 0): c for c in bp_chapters if isinstance(c, dict)}
 
     for ch_cursor in range(1, target_total_ch + 1):
+        tb_pre = _check_story_token_budget(cfg, story_dir)
+        if tb_pre.get("story_tripped"):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "story_id": story_label,
+                        "error": f"CIRCUIT_BREAKER_TOKEN_SPIKE before Chapter {ch_cursor}: {tb_pre['reason']}",
+                        "token_breaker": tb_pre,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 1
         out_file = chapters_dir / f"chapter_{ch_cursor:02d}.txt"
         is_final_batch = ch_cursor >= target_total_ch
         if resume_mode and out_file.exists():
@@ -2371,47 +2433,55 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
             novel_result_box["error"] = nov_obj.get("error") or (nov_proc.stderr.strip()[-500:] if nov_proc.stderr else f"exit {nov_proc.returncode}")
         novel_result_box["bundle"] = {"blueprint": bp_obj, "novel": nov_obj}
 
-    img_proc = subprocess.Popen(
-        [sys.executable, str(SCRIPT_DIR / "image_gen.py"), "generate", "--story-id", args.story_id, "--provider", "auto"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        env=child_env,
-    )
-    novel_thread = threading.Thread(target=_run_novel_chain, daemon=True)
-    novel_thread.start()
+    text_only_mode = bool(getattr(args, "text_only", False))
+    report["text_only_dry_run"] = text_only_mode
 
-    # Wait for Frame-0 images first so video generation can start immediately in parallel with the full novel!
-    img_out, img_err = img_proc.communicate()
-    report["steps"]["generate-images"] = _parse_json_output(img_out, img_err)
-
-    video_proc: subprocess.Popen[str] | None = None
-    if img_proc.returncode == 0 and getattr(args, "with_video", False):
-        cfg_workers = int(cfg.get("topai", {}).get("parallel_workers", 10))
-        workers = int(args.video_workers) if getattr(args, "video_workers", None) is not None else cfg_workers
-        vid_cmd = [
-            sys.executable,
-            str(SCRIPT_DIR / "topai_api.py"),
-            "run-story",
-            "--story-id",
-            args.story_id,
-            "--mode",
-            mode,
-            "--workers",
-            str(max(1, workers)),
-        ]
-        vid_max_rt = getattr(args, "video_max_runtime", None)
-        if vid_max_rt is not None and int(vid_max_rt) > 0:
-            vid_cmd.extend(["--max-runtime", str(int(vid_max_rt))])
-        video_proc = subprocess.Popen(
-            vid_cmd,
+    img_proc: subprocess.Popen[str] | None = None
+    if not text_only_mode:
+        img_proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT_DIR / "image_gen.py"), "generate", "--story-id", args.story_id, "--provider", "auto"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             env=child_env,
         )
+    novel_thread = threading.Thread(target=_run_novel_chain, daemon=True)
+    novel_thread.start()
+
+    # Wait for Frame-0 images first so video generation can start immediately in parallel with the full novel!
+    video_proc: subprocess.Popen[str] | None = None
+    if img_proc is not None:
+        img_out, img_err = img_proc.communicate()
+        report["steps"]["generate-images"] = _parse_json_output(img_out, img_err)
+        if img_proc.returncode == 0 and getattr(args, "with_video", False):
+            cfg_workers = int(cfg.get("topai", {}).get("parallel_workers", 10))
+            workers = int(args.video_workers) if getattr(args, "video_workers", None) is not None else cfg_workers
+            vid_cmd = [
+                sys.executable,
+                str(SCRIPT_DIR / "topai_api.py"),
+                "run-story",
+                "--story-id",
+                args.story_id,
+                "--mode",
+                mode,
+                "--workers",
+                str(max(1, workers)),
+            ]
+            vid_max_rt = getattr(args, "video_max_runtime", None)
+            if vid_max_rt is not None and int(vid_max_rt) > 0:
+                vid_cmd.extend(["--max-runtime", str(int(vid_max_rt))])
+            video_proc = subprocess.Popen(
+                vid_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=child_env,
+            )
+    else:
+        img_err = ""
+        report["steps"]["generate-images"] = {"ok": True, "skipped": True, "reason": "text_only_dry_run"}
 
     novel_thread.join()
     nov_rc = int(novel_result_box.get("rc", 1))
@@ -2428,7 +2498,7 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
         report["error"] = novel_result_box.get("error") or f"exit {nov_rc}"
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1
-    if img_proc.returncode != 0:
+    if img_proc is not None and img_proc.returncode != 0:
         if video_proc is not None:
             video_proc.wait()
         report["ok"] = False
@@ -2472,32 +2542,38 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
             },
         }
 
-    # Stage 5: Export locally (-part 1) and only publish CMS when --publish is explicitly set
-    if getattr(args, "publish", False):
-        final_name = "publish-part1"
-        final_cmd = [sys.executable, str(SCRIPT_DIR / "pipeline_manager.py"), "publish-part1", "--story-id", args.story_id]
+    # Stage 5: Export locally (-part 1) and only publish CMS when --publish is explicitly set (skip on --text-only)
+    if text_only_mode:
+        final_name = "text-only-dry-run"
+        report["steps"][final_name] = {"ok": True, "skipped_export_and_cms": True}
     else:
-        final_name = "complete-part1"
-        final_cmd = [
-            sys.executable,
-            str(SCRIPT_DIR / "pipeline_manager.py"),
-            "complete-part1",
-            "--story-id",
-            args.story_id,
-            "--compact",
-        ]
-    fin_proc = subprocess.run(final_cmd, capture_output=True, text=True, encoding="utf-8")
-    report["steps"][final_name] = _parse_json_output(fin_proc.stdout, fin_proc.stderr)
-    if fin_proc.returncode != 0:
-        report["ok"] = False
-        report["failed_step"] = final_name
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 1
+        if getattr(args, "publish", False):
+            final_name = "publish-part1"
+            final_cmd = [sys.executable, str(SCRIPT_DIR / "pipeline_manager.py"), "publish-part1", "--story-id", args.story_id]
+        else:
+            final_name = "complete-part1"
+            final_cmd = [
+                sys.executable,
+                str(SCRIPT_DIR / "pipeline_manager.py"),
+                "complete-part1",
+                "--story-id",
+                args.story_id,
+                "--compact",
+            ]
+        fin_proc = subprocess.run(final_cmd, capture_output=True, text=True, encoding="utf-8")
+        report["steps"][final_name] = _parse_json_output(fin_proc.stdout, fin_proc.stderr)
+        if fin_proc.returncode != 0:
+            report["ok"] = False
+            report["failed_step"] = final_name
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 1
 
     latest_story_dir = pm.resolve_story_dir(cfg, runs_dir, args.story_id)
+    token_breaker = _check_story_token_budget(cfg, latest_story_dir)
     validation_summary = {
         "story_id": args.story_id,
         "mode": mode,
+        "text_only_dry_run": text_only_mode,
         "hook_validation": report["steps"]["rewrite-hook"].get("validation"),
         "scripts_validation": {
             "ok": report["steps"]["generate-scripts"].get("validation", {}).get("ok"),
@@ -2507,23 +2583,24 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
                 for s in report["steps"]["generate-scripts"].get("validation", {}).get("scripts", [])
             ],
         },
-        "images_ok": report["steps"]["generate-images"].get("ok"),
+        "images_ok": ("SKIPPED_TEXT_ONLY" if text_only_mode else report["steps"]["generate-images"].get("ok")),
         "images_issues": report["steps"]["generate-images"].get("remaining_issues"),
         "novel_chapter_stats": report["steps"]["generate-novel"].get("chapter_stats"),
         "novel_word_warnings": report["steps"]["generate-novel"].get("word_count_warnings"),
         "logic_audit": report["steps"]["audit-novel"].get("audit"),
+        "token_breaker": token_breaker,
     }
     (latest_story_dir / "validation_summary.json").write_text(
         json.dumps(validation_summary, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    check_file = pm.write_story_check_report(cfg, runs_dir, args.story_id)
-    models_file = write_gpt_models_report(cfg, runs_dir, args.story_id)
+    check_file = None if text_only_mode else pm.write_story_check_report(cfg, runs_dir, args.story_id)
+    models_file = None if text_only_mode else write_gpt_models_report(cfg, runs_dir, args.story_id)
 
     # Auto-translate Hook + 10 Scripts to VI and update master G:\VIDEO AI\TONG_HOP_SCRIPT.xlsx
     # In decoupled batch mode (--skip-excel), batch_runner.py syncs Excel periodically to avoid rewrite contention.
     excel_script = SCRIPT_DIR / "export_review_excel.py"
-    if excel_script.exists() and not bool(getattr(args, "skip_excel", False)):
+    if not text_only_mode and excel_script.exists() and not bool(getattr(args, "skip_excel", False)):
         try:
             subprocess.run(
                 [sys.executable, str(excel_script), "--story-id", args.story_id, "--workers", "1"],
@@ -2558,14 +2635,16 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
     report["check_file"] = str(check_file) if check_file else None
     report["models_file"] = str(models_file) if models_file else None
     report["api_usage_summary"] = usage_summary
+    report["token_breaker"] = token_breaker
 
     if getattr(args, "compact", False):
         compact_summary = {
             "ok": True,
             "story_id": args.story_id,
             "mode": mode,
-            "published_to_cms": bool(getattr(args, "publish", False)),
-            "with_video": bool(getattr(args, "with_video", False)),
+            "text_only_dry_run": text_only_mode,
+            "published_to_cms": bool(getattr(args, "publish", False)) and not text_only_mode,
+            "with_video": bool(getattr(args, "with_video", False)) and not text_only_mode,
             "check_file": str(check_file) if check_file else None,
             "models_file": str(models_file) if models_file else None,
             "hook_validation": validation_summary["hook_validation"],
@@ -2580,6 +2659,7 @@ def cmd_run_part1(args: argparse.Namespace) -> int:
             "novel_chapter_stats": validation_summary["novel_chapter_stats"],
             "novel_word_warnings": validation_summary["novel_word_warnings"],
             "logic_audit": validation_summary["logic_audit"],
+            "token_breaker": token_breaker,
             "api_usage_summary": usage_summary,
             "final": report["steps"][final_name],
         }
@@ -2641,6 +2721,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--no-quota", action="store_true", help="Disable per-call provider quota polling")
     p_all.add_argument("--skip-audit", action="store_true", help="Skip the API-based logic audit step while keeping all free Python validations")
     p_all.add_argument("--skip-excel", action="store_true", help="Skip per-story Excel workbook rebuild (used by decoupled batch_runner)")
+    p_all.add_argument("--text-only", action="store_true", help="Dry-run mode: Hook + 10 Scripts + Blueprint + Novel + Audit ONLY (0d image/video/CMS spend)")
     p_all.add_argument("--resume", action="store_true", help="Skip already-valid hook/scripts/blueprint/chapters when resuming")
     p_all.add_argument("--compact", action="store_true", help="Print minimal single-line JSON summary")
     p_all.set_defaults(func=cmd_run_part1)

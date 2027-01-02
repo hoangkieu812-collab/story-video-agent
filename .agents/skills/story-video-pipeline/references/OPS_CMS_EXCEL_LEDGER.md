@@ -35,10 +35,11 @@
 | **O-06** | **PowerShell `python` vs `.venv` missing `requests`** | System `python` lacked `requests`/`playwright`, causing `ModuleNotFoundError`. | Always invoke `G:\AntiGravity\story-video-agent\.venv\Scripts\python.exe`. |
 | **O-07** | **A/B tests overwriting live `G:\VIDEO AI\` or `manifest.json`** | Running test rewrites via `--story-id` mutated production exports. | Added standalone `--story-dir` + `_assemble_standalone_story()` in `openai_content.py` (never touches `G:\VIDEO AI\` or `manifest.json`). |
 | **O-08** | **SSE proxy `previous_response_id` HTTP 400** | Stateless gateways reject `previous_response_id` on multi-turn calls. | `call_responses_api` automatically falls back to full `input` history on HTTP 400 and streams SSE (anti-524). |
+| **O-09** | **Full `G:` disk (`0.00 GB` free) truncated `batch_runner.py` to 0 bytes** | In-place rewrite during zero free space on `G:` emptied file (recovered from Git HEAD `65ea5c1`). | Added `min_free_disk_gb: 5.0` circuit breaker (`_check_export_disk_free_gb()`) in `batch_runner.py` to pause new story claims before disk fills. |
 
 ---
 
-## 3. How to Record a New Operational Lesson
+## 3. How to Record & Auto-Close a New Operational Lesson
 1. Document any new billing, Sheet, CMS, Excel, Playwright, or Windows trap as **`O-XX`** here.
 2. Add config/code guardrails to `config.json`, `pipeline_manager.py`, or `batch_runner.py`.
-3. Update `test_pipeline_backbone.py` if it protects a hard invariant.
+3. Add a regression test to `test_pipeline_backbone.py` and auto-close once verified (no manual user reminder required).

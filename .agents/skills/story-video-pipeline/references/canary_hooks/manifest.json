@@ -1,0 +1,79 @@
+{
+  "version": "1.0.0",
+  "created_at": "2027-01-02",
+  "description": "5 Golden Canary hooks covering all critical pipeline risk archetypes. Used with scripts/qa_gate.py canary.",
+  "hooks": [
+    {
+      "index": 1,
+      "id": "01_row111_hook127_standard",
+      "row": 111,
+      "hook_stt": "127",
+      "archetype": "STANDARD / FLOOR_SHOVE",
+      "tags": [
+        "STANDARD",
+        "RISK_KNOCKED_DOWN_FLOOR"
+      ],
+      "title_ref": "THE ENVELOPE AT THE ANNIVERSARY",
+      "what_it_tests": "Anti-Wax-Statue crowd (4-6 blurred guests), one-knee bare-ground shove posture (no wicker armchair), and 3 _intense + 7 natural pacing.",
+      "dir": "01_row111_hook127_standard"
+    },
+    {
+      "index": 2,
+      "id": "02_row120_hook136_door_reveal",
+      "row": 120,
+      "hook_stt": "136",
+      "archetype": "DOOR_REVEAL (Custom Row 120)",
+      "tags": [
+        "DOOR_REVEAL",
+        "CUSTOM_ROW_120"
+      ],
+      "title_ref": "THE PROMISE ON THE STAIRS",
+      "what_it_tests": "Solid opaque doorway reveal, zero disembodied floating hand/watch, 5 PA A + 5 PA C _intense split, and 90-degree head-turn shout.",
+      "dir": "02_row120_hook136_door_reveal"
+    },
+    {
+      "index": 3,
+      "id": "03_row181_hook228_covert_pa2",
+      "row": 181,
+      "hook_stt": "228",
+      "archetype": "COVERT_PA2 + PHONE_CALL + INNER_VO",
+      "tags": [
+        "COVERT_PA2",
+        "PHONE_CALL",
+        "INNER_VO"
+      ],
+      "title_ref": "THE ENVELOPE AT FOUR FIFTEEN",
+      "what_it_tests": "120-135mm telephoto voyeur silhouette, zero observer lip-sync theft, covert BGM=0.11, and indoor/car tag disambiguation.",
+      "dir": "03_row181_hook228_covert_pa2"
+    },
+    {
+      "index": 4,
+      "id": "04_row132_hook151_h3_bed",
+      "row": 132,
+      "hook_stt": "151",
+      "archetype": "H3_BED_AFFAIR + PHONE_PROOF",
+      "tags": [
+        "H3_PRIORITY",
+        "PHONE_PROOF",
+        "CUSTOM_ROW_132"
+      ],
+      "title_ref": "THE RING HE LEFT BEHIND",
+      "what_it_tests": "Direct MiniMax H3 SV33 routing (excluded from unexpected-H3 breaker via originally_h3_priority) + 25-30 spoken word budget lock.",
+      "dir": "04_row132_hook151_h3_bed"
+    },
+    {
+      "index": 5,
+      "id": "05_row173_hook220_covert_pa1_novel",
+      "row": 173,
+      "hook_stt": "220",
+      "archetype": "COVERT_PA1 + PHONE_CALL (Novel Drama)",
+      "tags": [
+        "COVERT_PA1",
+        "PHONE_CALL"
+      ],
+      "title_ref": "THE DEADLINE BETWEEN US",
+      "what_it_tests": "Pure covert eavesdrop (0 observer lines), 2,150w/ch novel target, Hook payoff <= Ch 1, 240-name pool, zero fake-outs, and 2-layer audit-novel.",
+      "dir": "05_row173_hook220_covert_pa1_novel"
+    }
+  ]
+}

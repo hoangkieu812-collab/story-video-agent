@@ -261,6 +261,75 @@ def test_7_modular_skills_and_ledgers_integrity() -> None:
     check("<ASSIGNED_NEW_CHARACTER_NAME_POOL>" in bp_prompt, "openai_content._build_blueprint_prompt injects <ASSIGNED_NEW_CHARACTER_NAME_POOL>")
 
 
+def test_8_novel_audit_and_qa_gates_museum() -> None:
+    print("\n8. Novel/Audit regression museum, circuit breakers & qa_gate.py wiring")
+    import openai_content as oc
+
+    # 8a: Copy-paste 8-gram opening (N-07) + Sleepy ending (N-03) + POV flip (N-06) + low dialogue + missing THE END
+    filler_fp = "I watched the hallway carefully as my pulse pounded against my ribs and I held my breath beside the door. " * 25
+    filler_3p = "He walked across the cold stone lobby toward the elevator doors without speaking to anyone standing near the desk. " * 25
+    ch1_bad = "CHAPTER 1:THE FIRST NIGHT\n" + filler_fp + "I turned off the light and fell asleep quietly waiting for morning.\n"
+    ch2_bad = "CHAPTER 2:THE NEXT MOVE\nI turned off the light and fell asleep quietly waiting for morning. " + filler_3p
+    novel_bad = f"{ch1_bad}\n\n{ch2_bad}"
+    det_bad = oc._run_deterministic_novel_checks(novel_bad, {}, ch_min=2000, ch_max=2800)
+    bad_cats = {f.get("category") for f in (det_bad.get("flags") or [])}
+    check("weak_ending_pattern" in bad_cats, "Novel forensics catches sleepy/waiting-for-morning ending (N-03)")
+    check("copy_paste_opening" in bad_cats, "Novel forensics catches verbatim 8-gram copy-paste opening (N-07)")
+    check("low_dialogue" in bad_cats, "Novel forensics catches <30% low-dialogue prose wall")
+    check("missing_the_end" in bad_cats, "Novel forensics catches missing 'THE END' in final chapter")
+
+    # Check POV flip detection with majority 1st-person (2 of 3 chapters)
+    novel_pov = (
+        "CHAPTER 1:ONE\n" + filler_fp + 'I said "Stop right there!"\n\n'
+        "CHAPTER 2:TWO\n" + filler_3p + 'He said "Leave now."\n\n'
+        "CHAPTER 3:THREE\n" + filler_fp + 'I told her "We are done." THE END\n'
+    )
+    det_pov = oc._run_deterministic_novel_checks(novel_pov, {}, ch_min=2000, ch_max=2800)
+    check(any(f.get("category") == "pov_flip" and f.get("chapter") == "Ch 2" for f in det_pov.get("flags", [])), "Novel forensics catches abrupt 1st->3rd POV flip (N-06)")
+
+    # 8b: Name pool excludes banned attractors and differs across stories (N-08)
+    banned = {"Daniel", "Claire", "Evan", "Nora", "Elena", "Mercer", "Bennett", "Tessa", "Caleb", "Hale", "Vance"}
+    p1 = oc._sample_blueprint_name_pool("museum_a", "Jake spoke.")
+    p2 = oc._sample_blueprint_name_pool("museum_b", "Jake spoke.")
+    flat1 = set(p1["male_first"] + p1["female_first"] + p1["surnames"])
+    check(not (flat1 & banned), "Blueprint name pool contains zero banned attractors (N-08)")
+    check(p1 != p2, "Blueprint name pool varies deterministically by story_id")
+
+    # 8c: Circuit breakers config, batch_runner.py wiring & qa_gate.py subcommands
+    cfg = json.loads((SKILL_DIR / "config.json").read_text(encoding="utf-8"))
+    cb = cfg.get("circuit_breakers", {})
+    check(cb.get("max_billed_tokens_per_story") == 300000, "circuit_breakers.max_billed_tokens_per_story == 300000")
+    check(cb.get("max_attempts_per_clip") == 4, "circuit_breakers.max_attempts_per_clip == 4")
+    check(cb.get("min_free_disk_gb") == 5.0, "circuit_breakers.min_free_disk_gb == 5.0")
+    check(cb.get("post_flight_default_pool") == 195 and cb.get("post_flight_default_sample") == 5, "post_flight defaults locked at 5/195")
+
+    br_txt = (SCRIPT_DIR / "batch_runner.py").read_text(encoding="utf-8")
+    check("originally_h3_priority" in br_txt, "batch_runner.py excludes originally_h3_priority from unexpected-H3 breaker")
+    check("quarantine.json" in br_txt and "_record_quarantine" in br_txt, "batch_runner.py quarantines retry storms to quarantine.json")
+    check("_check_export_disk_free_gb" in br_txt, "batch_runner.py enforces export disk-space circuit breaker")
+
+    qg_path = SCRIPT_DIR / "qa_gate.py"
+    check(qg_path.exists(), "qa_gate.py exists")
+    if qg_path.exists():
+        qg_txt = qg_path.read_text(encoding="utf-8")
+        check("post-flight" in qg_txt and "canary" in qg_txt and "--list" in qg_txt, "qa_gate.py exposes post-flight, canary, and --list")
+
+    ch_manifest = REFS_DIR / "canary_hooks" / "manifest.json"
+    check(ch_manifest.exists(), "references/canary_hooks/manifest.json exists")
+    if ch_manifest.exists():
+        ch_data = json.loads(ch_manifest.read_text(encoding="utf-8"))
+        hooks = ch_data.get("hooks") or []
+        check(len(hooks) == 5, f"canary_hooks contains exactly 5 Golden hooks (got {len(hooks)})")
+        all_files_ok = all(
+            (REFS_DIR / "canary_hooks" / str(h.get("dir") or "") / "opening.txt").exists()
+            and (REFS_DIR / "canary_hooks" / str(h.get("dir") or "") / "hook.txt").exists()
+            and (REFS_DIR / "canary_hooks" / str(h.get("dir") or "") / "opening.txt").stat().st_size > 500
+            and (REFS_DIR / "canary_hooks" / str(h.get("dir") or "") / "hook.txt").stat().st_size > 500
+            for h in hooks
+        )
+        check(all_files_ok, "All 5 Golden Canary hooks have non-empty opening.txt and hook.txt")
+
+
 def main() -> int:
     test_1_py_compile_all_scripts()
     test_2_config_and_tag_rules_integrity()
@@ -269,6 +338,7 @@ def main() -> int:
     test_5_hook_classifier_benchmarks()
     test_6_batch_runner_h3_fallback_wiring()
     test_7_modular_skills_and_ledgers_integrity()
+    test_8_novel_audit_and_qa_gates_museum()
 
     print("\n===========================================")
     if FAILURES:

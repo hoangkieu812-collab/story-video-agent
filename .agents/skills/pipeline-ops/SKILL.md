@@ -20,6 +20,10 @@ Load **ONLY** this skill for running batches, syncing Google Sheets/Excel, publi
 .\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\batch_runner.py run --count 80 --parallel 32 --compact
 .\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\pipeline_manager.py start-from-sheet --compact
 .\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\export_review_excel.py --no-translate
+.\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\qa_gate.py post-flight --sample 5 --pool 195
+.\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\qa_gate.py canary --list
+.\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\qa_gate.py canary --mode text-only
+.\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\qa_gate.py canary --mode full
 .\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\test_pipeline_backbone.py
 ```
 

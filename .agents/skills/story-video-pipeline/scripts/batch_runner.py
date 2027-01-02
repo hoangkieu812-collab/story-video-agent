@@ -24,6 +24,7 @@ import dataclasses
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -131,10 +132,41 @@ class ClipTask:
     flowsmuse_frame0_blocked: bool = False
     no_soften_on_policy: bool = False
     is_h3_priority: bool = False
+    originally_h3_priority: bool = False
+    total_attempts: int = 0
     image_softened: bool = False
     flowsmuse_task_retries: int = 0
     infra_retries: int = 0
     errors: list[str] = dataclasses.field(default_factory=list)
+
+
+_QUARANTINE_LOCK = threading.Lock()
+
+
+def _record_quarantine(runs_dir: Path, entry: dict[str, Any]) -> Path:
+    """Persist quarantined clip/story records atomically to runs/story_pipeline/quarantine.json."""
+    q_path = runs_dir / "quarantine.json"
+    with _QUARANTINE_LOCK:
+        existing: list[dict[str, Any]] = []
+        if q_path.exists():
+            try:
+                raw = json.loads(q_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    existing = raw
+            except Exception:
+                existing = []
+        existing.append({"at": pm.now_iso(), **entry})
+        tmp = q_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(q_path)
+    return q_path
+
+
+def _check_export_disk_free_gb(cfg: dict[str, Any]) -> float:
+    """Return free space in GB on the export directory volume (prevents 0-byte file truncation)."""
+    base_dir = pm.get_video_ai_base_dir(cfg)
+    usage = shutil.disk_usage(base_dir)
+    return round(usage.free / (1024 ** 3), 2)
 
 
 class GlobalVideoPool:
@@ -249,13 +281,25 @@ class GlobalVideoPool:
             "clips_enqueued": 0,
             "clips_done": 0,
             "clips_failed": 0,
+            "clips_quarantined": 0,
             "mgmuse_done": 0,
             "flowsmuse_done": 0,
             "topai_done": 0,
             "h3_done": 0,
             "image_softened": 0,
             "stories_finalized": 0,
+            "non_h3_clips_completed": 0,
+            "non_h3_clips_escalated_to_h3": 0,
+            "non_h3_clips_failed": 0,
+            "video_breaker_tripped": False,
+            "video_breaker_reason": "",
         }
+        cb_cfg = cfg.get("circuit_breakers", {}) or {}
+        self.cb_enabled = bool(cb_cfg.get("enabled", True))
+        self.max_attempts_per_clip = max(2, int(cb_cfg.get("max_attempts_per_clip", 4) or 4))
+        self.early_gate_min_non_h3_clips = max(10, int(cb_cfg.get("early_gate_min_non_h3_clips", 30) or 30))
+        self.early_gate_max_unexpected_h3_rate = float(cb_cfg.get("early_gate_max_unexpected_h3_rate", 0.30) or 0.30)
+        self.early_gate_max_clip_fail_rate = float(cb_cfg.get("early_gate_max_clip_fail_rate", 0.30) or 0.30)
         self._threads: list[threading.Thread] = []
 
     def _get_topai_models(self) -> list[dict[str, Any]] | None:
@@ -354,12 +398,38 @@ class GlobalVideoPool:
         if self.h3_emergency_fallback and self.h3_workers > 0 and not task.is_h3_priority:
             task.is_h3_priority = True
             task.infra_retries = 0
+            if not task.originally_h3_priority:
+                with self.cv:
+                    self.stats["non_h3_clips_escalated_to_h3"] += 1
+                    self._check_video_early_breaker_locked()
             _log(f"[VideoPool] Final Emergency H3 SV33 Rescue: {task.story_id} #{task.idx} after Muse + prompt/image soften exhausted.")
             with self.cv:
                 self.h3_q.append(task)
                 self.cv.notify_all()
             return
         self._mark_clip_terminal(task, succeeded=False, provider=provider, err_msg=" | ".join(task.errors))
+
+    def _check_video_early_breaker_locked(self) -> None:
+        """Pipeline 2 early-batch breaker: ONLY evaluates non-H3-priority clips (excludes pre-designated H3 rows)."""
+        if not self.cb_enabled or self.stats.get("video_breaker_tripped"):
+            return
+        n = int(self.stats.get("non_h3_clips_completed", 0))
+        if n < self.early_gate_min_non_h3_clips:
+            return
+        esc = int(self.stats.get("non_h3_clips_escalated_to_h3", 0))
+        fl = int(self.stats.get("non_h3_clips_failed", 0))
+        esc_rate = esc / max(1, n)
+        fail_rate = fl / max(1, n)
+        reason = ""
+        if esc_rate > self.early_gate_max_unexpected_h3_rate:
+            reason = f"unexpected_h3_fallback_rate={esc_rate:.1%} ({esc}/{n}) > {self.early_gate_max_unexpected_h3_rate:.0%}"
+        elif fail_rate > self.early_gate_max_clip_fail_rate:
+            reason = f"non_h3_clip_fail_rate={fail_rate:.1%} ({fl}/{n}) > {self.early_gate_max_clip_fail_rate:.0%}"
+        if reason:
+            self.stats["video_breaker_tripped"] = True
+            self.stats["video_breaker_reason"] = reason
+            self.stop_event.set()
+            _log(f"[CIRCUIT BREAKER][VIDEO_EARLY_GATE] {reason} -> stopping NEW story claims (in-flight work continues cleanly).")
 
     def start(self) -> None:
         for i in range(self.mgmuse_workers):
@@ -488,6 +558,7 @@ class GlobalVideoPool:
                     idx=idx,
                     no_soften_on_policy=is_no_soften,
                     is_h3_priority=(is_h3_priority and self.h3_workers > 0),
+                    originally_h3_priority=(is_h3_priority and self.h3_workers > 0),
                 )
                 if t_obj.is_h3_priority:
                     self.h3_q.append(t_obj)
@@ -586,7 +657,14 @@ class GlobalVideoPool:
                     self.stats["topai_done"] += 1
             else:
                 self.stats["clips_failed"] += 1
+                if status_override == "quarantined":
+                    self.stats["clips_quarantined"] += 1
                 self.story_failed_clips[sid] = self.story_failed_clips.get(sid, 0) + 1
+            if not task.originally_h3_priority:
+                self.stats["non_h3_clips_completed"] += 1
+                if not succeeded:
+                    self.stats["non_h3_clips_failed"] += 1
+                self._check_video_early_breaker_locked()
             self.story_remaining[sid] = max(0, self.story_remaining.get(sid, 1) - 1)
             if self.story_remaining[sid] == 0:
                 finalize_now = True
@@ -771,6 +849,35 @@ class GlobalVideoPool:
 
         if err:
             task.errors.append(f"{provider}[p{task.pass_idx}]: {err[:160]}")
+
+        # Count real clip failures (exclude provider outages & rate-limit waits) toward Retry Storm Quarantine.
+        if status not in ("provider_cooldown", "server_unavailable", "rate_limited", "quota_exhausted"):
+            task.total_attempts += 1
+            if self.cb_enabled and task.total_attempts >= self.max_attempts_per_clip:
+                q_msg = (
+                    f"[QUARANTINED_RETRY_STORM] Exceeded max {self.max_attempts_per_clip} attempts "
+                    f"({task.total_attempts}) -> isolated to quarantine.json. " + " | ".join(task.errors[-4:])
+                )
+                _log(f"[CIRCUIT BREAKER][QUARANTINE] {task.story_id} #{task.idx}: {task.total_attempts} attempts -> quarantine.json")
+                _record_quarantine(
+                    self.runs_dir,
+                    {
+                        "story_id": task.story_id,
+                        "clip_idx": task.idx,
+                        "provider": provider,
+                        "attempts": task.total_attempts,
+                        "originally_h3_priority": task.originally_h3_priority,
+                        "errors": task.errors[-6:],
+                    },
+                )
+                self._mark_clip_terminal(
+                    task,
+                    succeeded=False,
+                    provider=provider,
+                    err_msg=q_msg,
+                    status_override="quarantined",
+                )
+                return
 
         has_topai = bool(self.topai_keys) and (self.topai_overflow_workers + self.topai_fallback_only_workers) > 0
         has_flowsmuse_cfg = bool(self.flowsmuse_keys) and self.flowsmuse_workers > 0
@@ -1307,6 +1414,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     excel_pool = ThreadPoolExecutor(max_workers=1)
     excel_fut: Any = None
     finalized_counter = {"n": 0}
+    cb_cfg = cfg.get("circuit_breakers", {}) or {}
+    cb_enabled = bool(cb_cfg.get("enabled", True))
+    cb_min_stories = max(3, int(cb_cfg.get("early_gate_min_content_stories", 5) or 5))
+    cb_max_audit_fail_rate = float(cb_cfg.get("early_gate_max_audit_fail_rate", 0.40) or 0.40)
+    cb_max_img_fail_rate = float(cb_cfg.get("early_gate_max_image_fail_rate", 0.20) or 0.20)
+    cb_min_free_gb = float(cb_cfg.get("min_free_disk_gb", 5.0) or 5.0)
+    content_breaker_state: dict[str, Any] = {"tripped": False, "reason": ""}
 
     def _refresh_report(in_progress: bool = True, write_stamped: bool = False) -> tuple[Path, Path]:
         with results_lock:
@@ -1315,6 +1429,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         ok_cnt = sum(1 for r in att if r.get("ok"))
         skip_cnt = sum(1 for r in snap_stories if r.get("skipped"))
         vp_snap = video_pool.snapshot() if video_pool is not None else {}
+        cb_tripped = bool(content_breaker_state.get("tripped") or vp_snap.get("video_breaker_tripped"))
+        cb_reason = content_breaker_state.get("reason") or vp_snap.get("video_breaker_reason") or ""
         rep = {
             "ok": (not in_progress) and (len(att) - ok_cnt == 0) and ok_cnt > 0 and not stop_event.is_set(),
             "in_progress": in_progress,
@@ -1334,7 +1450,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             "succeeded": ok_cnt,
             "failed": len(att) - ok_cnt,
             "skipped": skip_cnt,
-            "quota_stopped": stop_event.is_set(),
+            "quota_stopped": stop_event.is_set() and not cb_tripped,
+            "circuit_breaker_tripped": cb_tripped,
+            "circuit_breaker_reason": cb_reason,
             "video_pool": vp_snap,
             "stories": snap_stories,
         }
@@ -1401,6 +1519,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     def _produce_one(slot_idx: int) -> dict[str, Any]:
         if stop_event.is_set():
             return {"slot": slot_idx, "skipped": True, "reason": "stopped_due_to_quota"}
+        if cb_enabled:
+            try:
+                free_gb = _check_export_disk_free_gb(cfg)
+                if free_gb < cb_min_free_gb:
+                    with results_lock:
+                        if not content_breaker_state["tripped"]:
+                            content_breaker_state["tripped"] = True
+                            content_breaker_state["reason"] = f"disk_free_gb={free_gb:.2f}GB < min={cb_min_free_gb:.1f}GB"
+                            stop_event.set()
+                            _log(
+                                f"[CIRCUIT BREAKER][DISK_SPACE_LOW] {content_breaker_state['reason']} "
+                                "-> stopping NEW story claims to prevent 0-byte file truncation."
+                            )
+                    return {"slot": slot_idx, "skipped": True, "reason": "stopped_due_to_low_disk"}
+            except Exception:
+                pass
         if buffer_sem is not None:
             while not buffer_sem.acquire(timeout=1.0):
                 if stop_event.is_set():
@@ -1464,6 +1598,29 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         with results_lock:
             results.append(summary)
+            # Pipeline 1 (Content) independent early-batch breaker (never triggers on video failures)
+            if cb_enabled and not content_breaker_state["tripped"]:
+                att_c = [r for r in results if not r.get("skipped")]
+                aud_checked = [r for r in att_c if str(r.get("audit_verdict") or "").upper() in ("PASS", "WARN", "FAIL")]
+                if len(aud_checked) >= cb_min_stories:
+                    aud_fails = sum(1 for r in aud_checked if str(r.get("audit_verdict") or "").upper() == "FAIL")
+                    aud_rate = aud_fails / max(1, len(aud_checked))
+                    if aud_rate > cb_max_audit_fail_rate:
+                        content_breaker_state["tripped"] = True
+                        content_breaker_state["reason"] = f"audit_fail_rate={aud_rate:.1%} ({aud_fails}/{len(aud_checked)}) > {cb_max_audit_fail_rate:.0%}"
+                img_checked = [r for r in att_c if r.get("images_ok") in (True, False)]
+                if not content_breaker_state["tripped"] and len(img_checked) >= cb_min_stories:
+                    img_fails = sum(1 for r in img_checked if r.get("images_ok") is False)
+                    img_rate = img_fails / max(1, len(img_checked))
+                    if img_rate > cb_max_img_fail_rate:
+                        content_breaker_state["tripped"] = True
+                        content_breaker_state["reason"] = f"image_fail_rate={img_rate:.1%} ({img_fails}/{len(img_checked)}) > {cb_max_img_fail_rate:.0%}"
+                if content_breaker_state["tripped"]:
+                    stop_event.set()
+                    _log(
+                        f"[CIRCUIT BREAKER][CONTENT_EARLY_GATE] {content_breaker_state['reason']} "
+                        "-> stopping NEW story claims (in-flight stories & video pool continue cleanly)."
+                    )
 
         # Immediately push 10 clips into Pipeline 2 (Global Video Pool) without waiting!
         if video_pool is not None:
