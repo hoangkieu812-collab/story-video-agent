@@ -1,5 +1,7 @@
 # Story-to-Video & Web Publishing Agent
 
+> **Tra cứu nhanh:** [COMMANDS_CHEATSHEET.md](./COMMANDS_CHEATSHEET.md) (bảng câu lệnh tiếng Việt: `/meditate`, `/ruminate`, QA, batch) · [PIPELINE_ARCHITECTURE_ATLAS.html](./docs/architecture/PIPELINE_ARCHITECTURE_ATLAS.html) (sơ đồ kiến trúc trực quan).
+
 Pipeline tự động chuyển thể hook từ Google Sheet (`Content AI`) thành trọn bộ truyện + 10 video `15s` dọc `9:16` xuất ra `G:\VIDEO AI\<N>.<DDMMHHmm>-<hookSTT>-part 2`, xuất bản CMS (`htc1.danhngon.pro`) và tổng hợp 2 tab EN/VI vào `G:\VIDEO AI\TONG_HOP_SCRIPT.xlsx`.
 
 ## Kiến trúc 2 dây chuyền tách biệt (`batch_runner.py`)

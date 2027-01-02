@@ -16,3 +16,7 @@ Whenever working inside `story-video-agent`, load ONLY the relevant domain skill
 5. **QA Release Gates & Circuit Breakers:** Respect `config.json -> circuit_breakers` (`300k` billed token spike, `>4` clip attempts → `quarantine.json`, `<5.0 GB` free disk on export volume, decoupled P1/P2 early-batch breakers excluding `originally_h3_priority`), use `qa_gate.py post-flight --sample 5 --pool 195` after batches, and use `--text-only` / `qa_gate.py canary` after major changes.
 6. **Always run the backbone regression test after editing rules, prompts, ledgers, or scripts:**
    `.venv\Scripts\python.exe .agents\skills\story-video-pipeline\scripts\test_pipeline_backbone.py`
+7. **Self-Maintenance Skills & Command Cheatsheet:**
+   - `/meditate` (`meditate-ledgers`): audit & prune contradictions, stale rules, duplicates, and token bloat across all 4 ledgers, 2 runtime JSONs, `config.json`, prompts, and `SKILL.md` files.
+   - `/ruminate` (`ruminate-batch`): mine `batch_latest.json`, `quarantine.json`, `post_flight_latest.md`, and `DATA/logic_audit.json` for missed recurring failure patterns.
+   - `"mở bảng lệnh"`: open `COMMANDS_CHEATSHEET.md` at the repo root (Vietnamese quick reference for all Agent triggers, QA gates, and production commands).

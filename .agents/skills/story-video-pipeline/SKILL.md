@@ -23,8 +23,11 @@ Run all scripts with `.venv\Scripts\python.exe`. **Never read long generated `.t
 | **[audit-novel](../audit-novel/SKILL.md)** | 2-layer novel QA (Python forensics + 10-pillar seam audit + auto-fix) | [NOVEL_PLAYBOOK_AND_BUG_LEDGER.md](./references/NOVEL_PLAYBOOK_AND_BUG_LEDGER.md) + `novel_learned_rules.json` |
 | **[video-render-qa](../video-render-qa/SKILL.md)** | MuseFlows 50w → SV59 → H3 SV33, FFmpeg BGM, 3-tier `post_batch_qa.py` | [VIDEO_PROVIDER_AND_QA_LEDGER.md](./references/VIDEO_PROVIDER_AND_QA_LEDGER.md) + `qa_checklist.md` |
 | **[pipeline-ops](../pipeline-ops/SKILL.md)** | `batch_runner.py`, Google Sheet, CMS, Excel 2-tab, API billing/quota | [OPS_CMS_EXCEL_LEDGER.md](./references/OPS_CMS_EXCEL_LEDGER.md) + `config.json` |
+| **[meditate-ledgers](../meditate-ledgers/SKILL.md)** | `/meditate`: audit & prune contradictions, stale rules, duplicates | All 4 `*_LEDGER.md` + 2 runtime JSONs + `config.json` |
+| **[ruminate-batch](../ruminate-batch/SKILL.md)** | `/ruminate`: mine batch/quarantine/audit logs for missed failure patterns | `batch_latest.json`, `quarantine.json`, `post_flight_latest.md`, `logic_audit.json` |
 
-## Architecture Atlas (Shareable Visual Diagrams)
+## Vietnamese Command Cheatsheet & Architecture Atlas
+- Quick command reference (Vietnamese): `COMMANDS_CHEATSHEET.md` (trigger: `"mở bảng lệnh"`).
 - Interactive HTML & 4 high-res PNGs: `docs/architecture/PIPELINE_ARCHITECTURE_ATLAS.html` (regenerate with `docs/architecture/render_diagrams.py`).
 
 ## On-Demand References (Load ONLY When Editing Rules or Running QA)

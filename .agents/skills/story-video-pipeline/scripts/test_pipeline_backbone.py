@@ -329,6 +329,18 @@ def test_8_novel_audit_and_qa_gates_museum() -> None:
         )
         check(all_files_ok, "All 5 Golden Canary hooks have non-empty opening.txt and hook.txt")
 
+    # 8d: Self-maintenance skills (meditate-ledgers, ruminate-batch) & Vietnamese COMMANDS_CHEATSHEET.md
+    repo_root = SKILL_DIR.parent.parent.parent
+    for s_name in ("meditate-ledgers", "ruminate-batch"):
+        s_md = repo_root / ".agents" / "skills" / s_name / "SKILL.md"
+        check(s_md.exists(), f".agents/skills/{s_name}/SKILL.md exists")
+        if s_md.exists():
+            s_txt = s_md.read_text(encoding="utf-8")
+            has_fm = s_txt.startswith("---") and f"name: {s_name}" in s_txt and "description:" in s_txt
+            check(has_fm, f"{s_name}/SKILL.md has valid YAML frontmatter (name + description)")
+    cs_path = repo_root / "COMMANDS_CHEATSHEET.md"
+    check(cs_path.exists(), "COMMANDS_CHEATSHEET.md exists at repo root")
+
 
 def main() -> int:
     test_1_py_compile_all_scripts()
