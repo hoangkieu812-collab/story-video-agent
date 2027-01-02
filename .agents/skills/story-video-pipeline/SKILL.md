@@ -58,9 +58,9 @@ Run all scripts with `.venv\Scripts\python.exe`. **Never read long generated `.t
 
 ### 1. Batch Mode (Recommended — Decoupled 2-Pipeline Hybrid)
 ```powershell
-.\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\batch_runner.py run --count 80 --parallel 6 --compact
+.\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\batch_runner.py run --count 195 --parallel 32 --buffer 100 --flowsmuse-workers 50 --mgmuse-workers 12 --topai-workers 0 --compact
 ```
-- **Pipeline 1 (Content Producer):** `--parallel 6` (default), buffer `--buffer 100` stories ahead. Writes Hook → 10 Scripts → 10 Images (A1 Vision Gate) + 8-Chapter Novel → Logic Audit → CMS, then pushes 10 independent clip tasks into Pipeline 2 immediately (never waits on video renders).
+- **Pipeline 1 (Content Producer):** `--parallel 32` (default), buffer `--buffer 100` stories ahead. Writes Hook → 10 Scripts → 10 Images (A1 Vision Gate) + 8-Chapter Novel → Logic Audit → CMS, then pushes 10 independent clip tasks into Pipeline 2 immediately (never waits on video renders).
 - **Pipeline 2 (3-Step Streamlined Video Pool — Updated 2027-01-02):**
   - **Step 1 — MuseFlows (`flowsmuse_workers: 50`, `~160–187đ/clip`, `94.8%` pass):** Priority 1 with **strict first-attempt wait gate** (`strict_flowsmuse_first_attempt: true`): on outage/maintenance, PAUSES non-H3 queue and probes `/api/v1/me` every `60s` until MuseFlows recovers.
   - **MGMUSE (`mgmuse_workers: 12`):** Drains remaining wallet only; **auto-disables permanently (`-> 0`)** when balance `< 200đ` or quota exhausted (`allow_fallback_retry: false`).

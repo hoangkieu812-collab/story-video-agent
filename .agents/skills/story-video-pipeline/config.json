@@ -29,7 +29,7 @@
     "enabled": true,
     "track_quota": false,
     "base_url": "https://tuansieure.online/v1",
-    "default_model": "gpt-6.2-sol",
+    "default_model": "gpt-6.3-astra",
     "default_reasoning_effort": "medium",
     "hook_model": "gpt-6.3-astra",
     "hook_reasoning_effort": "high",

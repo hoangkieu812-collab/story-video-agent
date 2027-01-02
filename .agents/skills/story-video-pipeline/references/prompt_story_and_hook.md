@@ -42,7 +42,9 @@ Output rule:
 
 ---
 
-## Stage 3: Full Novel (6–9 Chapters, 2,000–2,500 words/chapter — `Instant` on `chatgpt.com`)
+## Stage 3: Full Novel [LEGACY — CHỈ THAM KHẢO WEB CHATGPT]
+
+> **Production Note (Updated 2027-01-02):** Production novel generation no longer uses this manual `chatgpt.com` prompt. It runs automatically via `scripts/openai_content.py` (`gpt-6.3-astra`, `2,150w/ch`, Hook Payoff in Ch 1, 0 fake-outs, runtime `<LEARNED_NOVEL_RULES>` from [`novel_learned_rules.json`](./novel_learned_rules.json)). See [`NOVEL_PLAYBOOK_AND_BUG_LEDGER.md`](./NOVEL_PLAYBOOK_AND_BUG_LEDGER.md) as the Single Source of Truth.
 
 To avoid ChatGPT single-message output truncation (which shrinks chapters below 2,000 words or breaks Copy Code blocks), generate **2 chapters per turn** in the same `Instant` chat thread (split across Subagent B for Turn 1–2 and Subagent C resuming `/c/<chat_id>` for Turn 3+ to limit context growth), saving each turn cleanly into `<data_dir>/chapters/chapter_01_02.txt`, `chapter_03_04.txt`, ... until `THE END`, then run `pipeline_manager.py assemble-story --story-id "<story_id>"`.
 

@@ -23,7 +23,7 @@
 
 ---
 
-## 2. Ops, Billing & Platform Bug Ledger (`O-01`–`O-08`)
+## 2. Ops, Billing & Platform Bug Ledger (`O-01`–`O-09`)
 
 | ID | Defect / Trap Discovered | Real Evidence | Permanent Rule / Fix |
 | :-: | :--- | :--- | :--- |
