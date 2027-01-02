@@ -223,6 +223,44 @@ def test_6_batch_runner_h3_fallback_wiring() -> None:
     check('provider == "h3_sv33"' in ta_txt, "topai_api.py supports provider='h3_sv33'")
 
 
+def test_7_modular_skills_and_ledgers_integrity() -> None:
+    print("\n7. Modular domain skills, 4 permanent ledgers & novel_learned_rules.json runtime injection")
+    skills_root = SKILL_DIR.parent
+    required_skills = [
+        "story-video-pipeline",
+        "hook-script-visual",
+        "write-novel",
+        "audit-novel",
+        "video-render-qa",
+        "pipeline-ops",
+    ]
+    for sk in required_skills:
+        p = skills_root / sk / "SKILL.md"
+        check(p.exists() and p.stat().st_size > 200, f"Skill '{sk}/SKILL.md' exists and non-empty")
+
+    required_ledgers = [
+        "HOOK_PLAYBOOK_AND_BUG_LEDGER.md",
+        "NOVEL_PLAYBOOK_AND_BUG_LEDGER.md",
+        "VIDEO_PROVIDER_AND_QA_LEDGER.md",
+        "OPS_CMS_EXCEL_LEDGER.md",
+    ]
+    for lg in required_ledgers:
+        p = REFS_DIR / lg
+        check(p.exists() and p.stat().st_size > 500, f"Ledger '{lg}' exists and non-empty")
+
+    nlr_path = REFS_DIR / "novel_learned_rules.json"
+    check(nlr_path.exists(), "novel_learned_rules.json exists")
+    if nlr_path.exists():
+        nlr = json.loads(nlr_path.read_text(encoding="utf-8"))
+        for key in ("blueprint_rules", "chapter_rules", "audit_watch_rules"):
+            check(isinstance(nlr.get(key), list) and len(nlr.get(key)) >= 4, f"novel_learned_rules.{key} has >=4 rules")
+
+    import openai_content as oc
+    bp_prompt = oc._build_blueprint_prompt("Jake confronted my wife.", "Hook text.", 8, story_seed="test_seed")
+    check("<LEARNED_NOVEL_RULES>" in bp_prompt and "[N-01" in bp_prompt, "openai_content._build_blueprint_prompt injects <LEARNED_NOVEL_RULES>")
+    check("<ASSIGNED_NEW_CHARACTER_NAME_POOL>" in bp_prompt, "openai_content._build_blueprint_prompt injects <ASSIGNED_NEW_CHARACTER_NAME_POOL>")
+
+
 def main() -> int:
     test_1_py_compile_all_scripts()
     test_2_config_and_tag_rules_integrity()
@@ -230,6 +268,7 @@ def main() -> int:
     test_4_validators_regression_guards()
     test_5_hook_classifier_benchmarks()
     test_6_batch_runner_h3_fallback_wiring()
+    test_7_modular_skills_and_ledgers_integrity()
 
     print("\n===========================================")
     if FAILURES:

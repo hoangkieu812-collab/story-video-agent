@@ -1,0 +1,30 @@
+{
+  "version": "1.0.0",
+  "updated_at": "2027-01-02",
+  "description": "Machine-readable learned rules automatically injected into GPT API prompts (generate-blueprint, generate-novel, audit-novel) so API calls NEVER start as a blank page. Add new lessons here after auditing batches; run test_pipeline_backbone.py afterwards.",
+  "blueprint_rules": [
+    "[N-01 HOOK_PAYOFF] Chapter 1 MUST reach the exact <HOOK> climax by 55-65% and advance PAST <HOOK> in the final 35-45% with a brand-new cliffhanger. Never stall <HOOK> into Ch 2-4.",
+    "[N-02 NO_EARLY_RESOLUTION] Keep the main antagonist active and dangerous through at least Chapter N-2. NEVER arrest, neutralize, or finalize divorce/settlement in Chapter 5 or 6.",
+    "[N-03 ZERO_FAKEOUT_CONTRACT] Every Ch K cliffhanger must have a real, concrete `next_chapter_payoff_contract` delivered in the first 300 words of Ch K+1 (zero spam texts, wrong numbers, delivery vans, or 'still under review').",
+    "[N-04 REALISTIC_CLOCK] Lock realistic travel times and clock intervals across chapters (e.g., a 50-minute drive cannot happen during a 20-minute ultimatum; never pack 5 meetings and calls into 2 minutes).",
+    "[N-05 US_LEGAL_PLAUSIBILITY] Do NOT invent inaccurate state-specific legal filings (e.g., unilateral 'Ohio dissolution' without joint agreement). Keep legal steps realistic for the named jurisdiction or use general accurate terms (divorce petition, temporary restraining order, subpoena).",
+    "[N-06 NAME_AND_AGE_LOCK] Never change a secondary character's name or age mid-story (e.g., sister Dana vs Leah, contradictory age at death). Assign every new character a unique name strictly from <ASSIGNED_NEW_CHARACTER_NAME_POOL>.",
+    "[N-07 EMOTIONAL_STAKES] Keep personal betrayal, dignity, family loyalty, and face-to-face confrontations central; do NOT turn Act 2-3 into dry accounting/banking paperwork."
+  ],
+  "chapter_rules": [
+    "[N-08 CLOCK_MONOTONIC] NEVER open Chapter K+1 at an earlier timestamp than Chapter K ended, unless explicitly framed as a clearly labeled flashback.",
+    "[N-09 NO_VERBATIM_REPEAT] NEVER copy-paste, echo, or recycle the final sentence(s) of <PREVIOUS_CHAPTER_ENDING> into the opening paragraph of the new chapter. Pick up seamlessly at the next beat.",
+    "[N-10 DIALOGUE_BALANCE] Target 45-70% dialogue lines; avoid both prose walls (<30% dialogue) AND dialogue saturation (>85% talking heads that strips physical grounding and interior reaction).",
+    "[N-11 TENSE_AND_POV_LOCK] Maintain ONE consistent verb tense (past tense preferred) and the EXACT `pov_lock` across the entire chapter. Never shift 1st-person to 3rd-person or past to present mid-chapter.",
+    "[N-12 WORD_DISCIPLINE] Respect the target word budget (~2,150 words; HARD CEILING 2,700 words) and end strictly on the planned `cliffhanger_beat` (NO sleep/lamp-off, NO waiting for Monday, NO wrap-up reflection after the hook).",
+    "[N-13 RECORDING_FIDELITY] When a chapter replays a recording, text, or document seen earlier, quote ONLY words and facts that actually occurred in the earlier scene — never invent retroactive lines."
+  ],
+  "audit_watch_rules": [
+    "[A-01 TRAVEL_AND_CLOCK] Verify timestamps across Story Bible, rolling_facts.txt, and chapter seams: flag HIGH for backward clock jumps (e.g., Ch 6 starting 13 min before Ch 5) or impossible travel/2-minute action packing.",
+    "[A-02 NAME_DRIFT] Cross-check all secondary character names (siblings, attorneys, doctors, detectives) across Ch 1..N; flag HIGH if a name drifts (e.g., Dana -> Leah).",
+    "[A-03 US_LEGAL_CHECK] Flag HIGH/MEDIUM if a state-specific legal procedure is materially wrong (e.g., unilateral 'Ohio dissolution' petition without joint agreement).",
+    "[A-04 FINALE_ACTUAL_RESOLUTION] Verify Ch N actually resolves central financial/loan/legal claims rather than leaving them as future 'intentions' (otherwise set ending_resolved=false).",
+    "[A-05 TENSE_AND_STAGING] Flag MEDIUM/HIGH for unmotivated past->present tense shifts, remote-video vs physical-porch staging contradictions, or unestablished evidence handoffs (coat/folder teleporting).",
+    "[A-06 DIALOGUE_SATURATION] Flag MEDIUM if sustained dialogue exceeds ~80-85% across most chapters and removes physical setting/emotional interiority."
+  ]
+}

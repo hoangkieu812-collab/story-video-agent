@@ -1,12 +1,16 @@
 # Story-Video Pipeline — Permanent Knowledge Backbone Rule
 
-Whenever working inside `story-video-agent` on hooks, tags, prompts, video generation, or QA:
+Whenever working inside `story-video-agent`, load ONLY the relevant domain skill and its permanent ledger so context stays lean and NO API call starts as a blank page:
 
-1. **Always consult the Master Backbone first:** Read `.agents/skills/story-video-pipeline/references/HOOK_PLAYBOOK_AND_BUG_LEDGER.md` before adding/tagging new hooks, modifying prompt templates, or adding `references/custom_hooks/row_*.md`.
-2. **Use `hook_classifier.py` for ALL new hooks & Sheet tag audits:** Never guess tags from memory or opening backstory alone — always classify based on the **15-second climax scene** using `.venv/Scripts/python.exe .agents/skills/story-video-pipeline/scripts/hook_classifier.py` (`classify` or `audit-sheet`).
+1. **4 Permanent Ledgers (Source of Truth):**
+   - Hook / Script / Frame-0: `.agents/skills/story-video-pipeline/references/HOOK_PLAYBOOK_AND_BUG_LEDGER.md` (+ runtime `hook_tag_rules.json` & `custom_hooks/`)
+   - Novel / Blueprint / Audit: `.agents/skills/story-video-pipeline/references/NOVEL_PLAYBOOK_AND_BUG_LEDGER.md` (+ runtime `novel_learned_rules.json` auto-injected into `openai_content.py`)
+   - Video Pool / BGM / Post-QA: `.agents/skills/story-video-pipeline/references/VIDEO_PROVIDER_AND_QA_LEDGER.md` (+ `qa_checklist.md`)
+   - Batch Ops / Billing / Sheet / CMS / Excel: `.agents/skills/story-video-pipeline/references/OPS_CMS_EXCEL_LEDGER.md`
+2. **Use `hook_classifier.py` for ALL new hooks & Sheet tag audits** (classify strictly by the **15-second climax scene**, never opening backstory alone).
 3. **Preserve locked production invariants:**
-   - Provider routing: `MGMUSE (12w, ~170đ) ≈ MuseFlows (10w) → TopAI Muse (~304đ) → Pass 1 PROMPT_ADJUST_NOTE → Tier-2 Image Soften → Final Emergency H3 SV33 (1.620đ)`. Route H3 priority strictly for `row 72` (`Hook #87`).
-   - Video style: 3 `_intense` (`01–03`, max 1 raised beat, zero `"Hah!"`, zero phantom table slams) + 7 Expressive Natural (`04–10`), Evidence-Driven Beat-2 Breakdown, Director-Driven Natural Editing (`0–2` cuts; `0` on `COVERT`/`SHOULDER_TOUCH`), Anti-Wax-Statue Crowd (`4–6` staggered blurred guests, `85mm f/1.8`), FFmpeg sidechain BGM (`0.11` covert / `0.21` natural / `0.22` `_intense`).
-   - High-CTR & Physics Locks: NO 1-person solo man phone call (exempt `COVERT_PA1/PA2`), Single-Location 15s + Parked-Car Lock, Open-Door No-Knock Lock, Knocked-Down One-Knee Bare-Ground Posture (ban vague `"lies"` & foreground chairs), ban `"daybed"`, far-shoulder outer-deltoid anti-choking touch on `SHOULDER_TOUCH`.
-4. **Always run the backbone regression test after editing rules, prompts, or scripts:**
+   - **Content & Novel:** All 5 GPT steps use `gpt-6.3-astra` (`high` hook/scripts/bp/audit, `medium` novel), `2,150w/ch` target (`2,000–2,800`, ceiling `2,700`), Python 240-name pool, Hook payoff in Ch 1, 0 fake-outs, runtime `<LEARNED_NOVEL_RULES>` injection.
+   - **Video Pool:** `MuseFlows (50w, ~160–187đ, 60s wait-gate) → TopAI SV59 (~304đ) → MiniMax H3 SV33 (1,620đ, 8w, priority rows [72, 132] & caught-in-bed)`. `MGMUSE` drains remaining balance & auto-disables (`-> 0`). `SV58/SV58-HD` dropped; `image_soften_retry_on_policy: false`.
+   - **Visual/Audio Locks:** Anti-Wax-Statue Crowd (`4–6` blurred guests), NO 1-person solo man phone call (exempt `COVERT`), Single-Location Parked-Car, Open-Door No-Knock, Knocked-Down One-Knee Bare-Ground, ban `daybed`, far-shoulder outer-deltoid `SHOULDER_TOUCH`, sidechain BGM (`0.11` covert / `0.21` natural / `0.22` `_intense`).
+4. **Always run the backbone regression test after editing rules, prompts, ledgers, or scripts:**
    `.venv\Scripts\python.exe .agents\skills\story-video-pipeline\scripts\test_pipeline_backbone.py`

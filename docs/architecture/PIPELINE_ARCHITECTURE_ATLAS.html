@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Story-Video Agent — Architecture Atlas (2027-01-02)</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #475569;
+    --line: #cbd5e1;
+    --blue: #1d4ed8;
+    --blue-bg: #eff6ff;
+    --blue-bd: #93c5fd;
+    --indigo: #4338ca;
+    --indigo-bg: #eef2ff;
+    --indigo-bd: #a5b4fc;
+    --emerald: #047857;
+    --emerald-bg: #ecfdf5;
+    --emerald-bd: #6ee7b7;
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --amber-bd: #fcd34d;
+    --rose: #be123c;
+    --rose-bg: #fff1f2;
+    --rose-bd: #fda4af;
+    --purple: #6d28d9;
+    --purple-bg: #f5f3ff;
+    --purple-bd: #c4b5fd;
+    --slate-bg: #f8fafc;
+    --dark: #0f172a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.42;
+    padding: 20px;
+  }
+  .toolbar {
+    max-width: 1520px;
+    margin: 0 auto 18px;
+    background: var(--dark);
+    color: #fff;
+    border-radius: 14px;
+    padding: 14px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .toolbar h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
+  .toolbar .sub { font-size: 12px; color: #cbd5e1; margin-top: 2px; }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+  .tab-btn {
+    border: 1px solid #334155;
+    background: #1e293b;
+    color: #e2e8f0;
+    padding: 7px 14px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .tab-btn.active { background: #3b82f6; border-color: #60a5fa; color: #fff; }
+  .atlas-container { max-width: 1520px; margin: 0 auto; display: flex; flex-direction: column; gap: 28px; }
+  .panel {
+    width: 1520px;
+    background: var(--card);
+    border: 1px solid #e2e8f0;
+    border-radius: 18px;
+    padding: 28px 32px 26px;
+    box-shadow: 0 8px 30px rgba(15, 23, 42, 0.06);
+  }
+  .panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    border-bottom: 2px solid #e2e8f0;
+    padding-bottom: 14px;
+    margin-bottom: 22px;
+  }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-bottom: 6px;
+  }
+  .panel-title { font-size: 24px; font-weight: 800; color: var(--ink); letter-spacing: -0.3px; }
+  .panel-sub { font-size: 13.5px; color: var(--muted); margin-top: 3px; }
+  .meta-right { text-align: right; font-size: 12px; color: var(--muted); }
+  .meta-right strong { color: var(--ink); }
+
+  /* Reusable boxes */
+  .box {
+    border-radius: 12px;
+    padding: 12px 14px;
+    border: 1.5px solid var(--line);
+    background: var(--slate-bg);
+  }
+  .box h4 { font-size: 13.5px; font-weight: 800; margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }
+  .box p, .box li { font-size: 12px; color: #334155; }
+  .box ul { padding-left: 16px; margin-top: 4px; }
+  .box li { margin-bottom: 2.5px; }
+  .code {
+    font-family: Consolas, "Cascadia Code", monospace;
+    font-size: 11px;
+    background: rgba(15, 23, 42, 0.06);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #0f172a;
+    font-weight: 600;
+  }
+  .pill {
+    display: inline-block;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    margin-top: 5px;
+    margin-right: 4px;
+  }
+  .c-blue { background: var(--blue-bg); border-color: var(--blue-bd); }
+  .c-blue h4 { color: var(--blue); }
+  .c-indigo { background: var(--indigo-bg); border-color: var(--indigo-bd); }
+  .c-indigo h4 { color: var(--indigo); }
+  .c-emerald { background: var(--emerald-bg); border-color: var(--emerald-bd); }
+  .c-emerald h4 { color: var(--emerald); }
+  .c-amber { background: var(--amber-bg); border-color: var(--amber-bd); }
+  .c-amber h4 { color: var(--amber); }
+  .c-rose { background: var(--rose-bg); border-color: var(--rose-bd); }
+  .c-rose h4 { color: var(--rose); }
+  .c-purple { background: var(--purple-bg); border-color: var(--purple-bd); }
+  .c-purple h4 { color: var(--purple); }
+  .c-dark { background: #0f172a; border-color: #1e293b; color: #f8fafc; }
+  .c-dark h4 { color: #93c5fd; }
+  .c-dark p, .c-dark li { color: #cbd5e1; }
+  .c-dark .code { background: #1e293b; color: #7dd3fc; }
+
+  .arrow-h {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 26px;
+    font-weight: 900;
+    color: #64748b;
+  }
+  .arrow-v {
+    text-align: center;
+    font-size: 22px;
+    font-weight: 900;
+    color: #64748b;
+    line-height: 1;
+    margin: 4px 0;
+  }
+  .section-bar {
+    font-size: 11.5px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    padding: 5px 12px;
+    border-radius: 7px;
+    margin-bottom: 10px;
+    display: inline-block;
+  }
+  .footer-strip {
+    margin-top: 18px;
+    padding: 10px 16px;
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11.8px;
+    color: #334155;
+  }
+  .hidden { display: none !important; }
+
+  /* Diagram 1 layout */
+  .e2e-grid {
+    display: grid;
+    grid-template-columns: 180px 30px 590px 30px 410px 30px 186px;
+    align-items: stretch;
+    gap: 0;
+  }
+  .lane {
+    border: 2px dashed #94a3b8;
+    border-radius: 14px;
+    padding: 14px;
+    background: #f8fafc;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .lane-blue { border-color: #60a5fa; background: #f8fbff; }
+  .lane-emerald { border-color: #34d399; background: #f6fefb; }
+  .lane-amber { border-color: #fbbf24; background: #fffdf5; }
+
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .three-col { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+  .four-col { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 12px; }
+  .five-col { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+
+  /* Diagram 3 cycle */
+  .loop-row { display: grid; grid-template-columns: 1fr 28px 1fr 28px 1fr; align-items: stretch; }
+  .loop-return {
+    margin-top: 14px;
+    padding: 14px 18px;
+    border-radius: 12px;
+    background: linear-gradient(90deg, #0f172a, #1e3a8a);
+    color: #fff;
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 14px;
+  }
+  .loop-return .lr-item {
+    background: rgba(255,255,255,0.09);
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 9px;
+    padding: 10px 12px;
+    font-size: 12px;
+  }
+  .loop-return .lr-item strong { color: #fde68a; display: block; margin-bottom: 3px; font-size: 12.5px; }
+
+  /* Diagram 4 novel */
+  .novel-top {
+    display: grid;
+    grid-template-columns: 205px 28px 340px 28px 350px 28px 477px;
+    align-items: stretch;
+  }
+  .kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 16px; }
+  .kpi {
+    border-radius: 12px;
+    padding: 12px 14px;
+    background: #0f172a;
+    color: #fff;
+    text-align: center;
+  }
+  .kpi .num { font-size: 24px; font-weight: 800; color: #34d399; }
+  .kpi .lbl { font-size: 11.5px; color: #cbd5e1; margin-top: 2px; }
+
+  @media print {
+    body { background: #fff; padding: 0; }
+    .toolbar { display: none; }
+    .panel { box-shadow: none; border: 1px solid #cbd5e1; page-break-after: always; }
+  }
+</style>
+</head>
+<body>
+
+<div class="toolbar">
+  <div>
+    <h1>Story-Video Agent — Sơ Đồ Kiến Trúc & Hệ Thống Tự Học</h1>
+    <div class="sub">Single Source of Truth: <span class="code" style="background:#1e293b;color:#7dd3fc;">config.json</span> · Repo: <span class="code" style="background:#1e293b;color:#7dd3fc;">story-video-agent</span> · Cập nhật: 2027-01-02</div>
+  </div>
+  <div class="tabs">
+    <button class="tab-btn active" onclick="showTab('all', this)">Xem tất cả (4 sơ đồ)</button>
+    <button class="tab-btn" onclick="showTab('view-e2e', this)">1. Toàn cảnh E2E</button>
+    <button class="tab-btn" onclick="showTab('view-brain', this)">2. Skills & Sổ cái</button>
+    <button class="tab-btn" onclick="showTab('view-loop', this)">3. Vòng lặp tự học</button>
+    <button class="tab-btn" onclick="showTab('view-novel', this)">4. Novel & Audit</button>
+  </div>
+</div>
+
+<div class="atlas-container">
+
+  <!-- ==================== DIAGRAM 1: END-TO-END PIPELINE ==================== -->
+  <section class="panel" id="view-e2e">
+    <div class="panel-header">
+      <div>
+        <span class="badge" style="background:#dbeafe;color:#1d4ed8;">Sơ đồ 1 / 4 · End-to-End Architecture</span>
+        <div class="panel-title">Toàn Cảnh Dây Chuyền Sản Xuất 2-Pipeline Song Song</div>
+        <div class="panel-sub">Tách biệt hoàn toàn luồng tạo nội dung (Content Producer) và luồng render video (Hybrid Global Video Pool) để không bao giờ nghẽn cổ chai.</div>
+      </div>
+      <div class="meta-right">
+        <div>Orchestrator: <strong>batch_runner.py</strong></div>
+        <div>Export: <strong>G:\VIDEO AI\&lt;N&gt;.&lt;DDMMHHmm&gt;-&lt;hookSTT&gt;-part 1/2</strong></div>
+      </div>
+    </div>
+
+    <div class="e2e-grid">
+      <!-- Column 1: Intake -->
+      <div class="lane" style="justify-content:center;">
+        <span class="section-bar" style="background:#e2e8f0;color:#0f172a;">Đầu vào (Intake)</span>
+        <div class="box c-blue">
+          <h4>Google Sheet</h4>
+          <p><strong>Content AI</strong></p>
+          <ul>
+            <li>Cột <span class="code">I:T</span>: Tag 15s climax</li>
+            <li>Cột <span class="code">U</span>: <span class="code">SKIP_HOOK</span></li>
+            <li>Không ghi đè <span class="code">F:U</span></li>
+          </ul>
+        </div>
+        <div class="arrow-v">↓</div>
+        <div class="box c-purple">
+          <h4>Phân loại Tag</h4>
+          <p><span class="code">hook_classifier.py</span></p>
+          <ul>
+            <li>Phân loại theo <strong>cảnh 15s cuối</strong></li>
+            <li>Cờ rủi ro: <span class="code">H3_BED</span>, <span class="code">FLOOR</span></li>
+          </ul>
+        </div>
+        <div class="arrow-v">↓</div>
+        <div class="box">
+          <h4>Bộ lọc & Cấp ID</h4>
+          <p><span class="code">pipeline_manager.py</span></p>
+          <ul>
+            <li>Cấp <span class="code">story_id</span> &amp; <span class="code">state.json</span></li>
+            <li>Tạo thư mục <span class="code">-part 1</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="arrow-h">→</div>
+
+      <!-- Column 2: Pipeline 1 Content Producer -->
+      <div class="lane lane-blue">
+        <span class="section-bar" style="background:#dbeafe;color:#1d4ed8;">Pipeline 1 · Content Producer Pool (--parallel 32, buffer 100)</span>
+        <div class="box c-indigo">
+          <h4>1. Viết lại Hook (650–750 từ)</h4>
+          <p><span class="code">openai_content.py rewrite-hook</span> · <strong>gpt-6.3-astra (high)</strong></p>
+          <p>1 câu/đoạn · Dừng đúng cao trào · Giữ tên gốc · Validate qua <span class="code">validators.py</span></p>
+        </div>
+        <div class="arrow-v">↓</div>
+        <div class="box c-indigo">
+          <h4>2. Tạo 10 Kịch Bản 15s + Frame-0 JSON</h4>
+          <p><span class="code">openai_content.py generate-scripts</span> · <strong>gpt-6.3-astra (high)</strong></p>
+          <p>Tự động tiêm <span class="code">hook_tag_rules.json</span> hoặc <span class="code">custom_hooks/row_*.md</span> · 3 <span class="code">_intense</span> + 7 Natural · Validate 9+ chốt chống lỗi</p>
+        </div>
+        <div class="arrow-v">↓ &nbsp; (Chạy song song 2 nhánh dưới đây) &nbsp; ↓</div>
+        <div class="two-col">
+          <div class="box c-purple">
+            <h4>3A. 10 Ảnh Frame-0 (SV3)</h4>
+            <p><span class="code">image_gen.py</span></p>
+            <ul>
+              <li>Tỷ lệ 9:16 (<span class="code">SV3 → SV66/SV71</span>)</li>
+              <li><strong>A1 Vision Gate</strong> soi lỗi mặt/tuổi/cửa/tư thế</li>
+              <li>Đồng bộ 1:1 với <span class="code">script_XX.txt</span></li>
+            </ul>
+          </div>
+          <div class="box c-emerald">
+            <h4>3B. Blueprint + Novel 8 Chương</h4>
+            <p><span class="code">openai_content.py</span></p>
+            <ul>
+              <li>BP: <strong>gpt-6.3-astra (high)</strong> + 240-name pool</li>
+              <li>Novel: <strong>gpt-6.3-astra (medium)</strong>, <strong>2,150w/ch</strong></li>
+              <li>Tự tiêm <span class="code">novel_learned_rules.json</span></li>
+            </ul>
+          </div>
+        </div>
+        <div class="two-col">
+          <div class="box c-rose">
+            <h4>4. Kiểm thử 2 tầng <span class="code">audit-novel</span></h4>
+            <p><strong>gpt-6.3-astra (high)</strong> + Layer-1 Python · Tự sửa tối đa 3 chương nếu <span class="code">FAIL</span></p>
+          </div>
+          <div class="box c-blue">
+            <h4>5. Đăng Web CMS (Playwright)</h4>
+            <p><span class="code">cms_publisher.py</span> → <span class="code">htc1.danhngon.pro</span> · Slug <span class="code">&lt;N&gt;-...</span> · Xuất <span class="code">link.txt</span></p>
+          </div>
+        </div>
+      </div>
+
+      <div class="arrow-h">→</div>
+
+      <!-- Column 3: Pipeline 2 Hybrid Video Pool -->
+      <div class="lane lane-amber">
+        <span class="section-bar" style="background:#fef3c7;color:#b45309;">Pipeline 2 · Streamlined 3-Step Video Pool</span>
+        <div class="box c-emerald">
+          <h4>Tier 1 · MuseFlows (Primary · 50 workers)</h4>
+          <p><span class="code">flowsmuse_api.py</span> · <strong>~160–187đ/clip</strong> · 94.8% Pass</p>
+          <p><strong>strict_flowsmuse_first_attempt:</strong> mất kết nối → tạm dừng &amp; probe mỗi <strong>60s</strong></p>
+        </div>
+        <div class="box" style="background:#f1f5f9;">
+          <h4>Drain-Only · MGMUSE (12 workers)</h4>
+          <p><span class="code">mgmuse_api.py</span> · ~170đ · Cạn ví → tự tắt vĩnh viễn (<span class="code">→ 0</span>)</p>
+        </div>
+        <div class="arrow-v">↓ (chỉ khi fail / block)</div>
+        <div class="box c-amber">
+          <h4>Tier 2 · TopAI SV59 (6 fallback workers)</h4>
+          <p><span class="code">topai_api.py</span> · <strong>~304đ/clip</strong> · 71.7% cứu lỗi</p>
+          <p>Tối đa 1 lần <span class="code">PROMPT_ADJUST_NOTE</span> · <span class="code">SV62</span> emergency only · Đã bỏ <span class="code">SV58/HD</span> &amp; <span class="code">Image Soften</span></p>
+        </div>
+        <div class="arrow-v">↓ (ưu tiên row 72, 132, cảnh giường &amp; cứu hộ cuối)</div>
+        <div class="box c-rose">
+          <h4>Tier 3 · MiniMax H3 SV33 (8 workers)</h4>
+          <p><strong>1,620đ/clip</strong> · <span class="code">768x1344</span> · 100% pass · Khóa 25–30 từ thoại</p>
+        </div>
+        <div class="arrow-v">↓</div>
+        <div class="box c-dark">
+          <h4>Hậu kỳ Audio BGM &amp; A4 Auto-Heal</h4>
+          <p><span class="code">audio_bgm.py</span> (FFmpeg <span class="code">-c:v copy</span> sidechain ducking): Covert <strong>0.11</strong> · Natural <strong>0.21</strong> · Intense <strong>0.22 (+1.5dB)</strong></p>
+        </div>
+      </div>
+
+      <div class="arrow-h">→</div>
+
+      <!-- Column 4: Output & QA -->
+      <div class="lane lane-emerald" style="justify-content:center;">
+        <span class="section-bar" style="background:#d1fae5;color:#047857;">Đầu ra &amp; QA</span>
+        <div class="box c-emerald">
+          <h4>Xuất Part 2</h4>
+          <p>Đủ <strong>10/10 MP4</strong>:</p>
+          <ul>
+            <li>Đổi tên <span class="code">-part 1 → -part 2</span></li>
+            <li>Root: <span class="code">hook/title/link</span> + <span class="code">01..10.mp4</span></li>
+            <li>Kỹ thuật trong <span class="code">DATA/</span></li>
+          </ul>
+        </div>
+        <div class="arrow-v">↓</div>
+        <div class="box c-blue">
+          <h4>Excel Tổng Hợp</h4>
+          <p><span class="code">export_review_excel.py</span></p>
+          <ul>
+            <li>2 tab EN / VI (mỗi 200 truyện)</li>
+            <li>Cột C = <strong>STT Hook</strong></li>
+          </ul>
+        </div>
+        <div class="arrow-v">↓</div>
+        <div class="box c-rose">
+          <h4>Post-Batch QA</h4>
+          <p><span class="code">post_batch_qa.py</span></p>
+          <ul>
+            <li>Tier 1: FFmpeg / bitrate</li>
+            <li>Tier 2: Whisper + F0</li>
+            <li>Tier 3: Vision high-res</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer-strip">
+      <span><strong>Luồng hạch toán API:</strong> <span class="code">POST tuansieure.online/api/usage/check</span> (công thức <span class="code">billed = input + 3 × output</span>)</span>
+      <span><strong>Bộ bảo vệ hồi quy:</strong> <span class="code">test_pipeline_backbone.py</span> (7 nhóm test tự động)</span>
+      <span><strong>Bảo mật:</strong> <span class="code">config.local.json</span> &amp; <span class="code">runs/</span> được gitignore tuyệt đối</span>
+    </div>
+  </section>
+
+  <!-- ==================== DIAGRAM 2: SKILLS, LEDGERS & BRAIN MAP ==================== -->
+  <section class="panel" id="view-brain">
+    <div class="panel-header">
+      <div>
+        <span class="badge" style="background:#ede9fe;color:#6d28d9;">Sơ đồ 2 / 4 · Modular Brain &amp; Progressive Disclosure</span>
+        <div class="panel-title">Kiến Trúc 1 Orchestrator + 5 Domain Skills + 4 Sổ Cái + 2 Rule JSON</div>
+        <div class="panel-sub">Agent CHỈ nạp đúng skill của công đoạn đang làm → tiết kiệm token, giảm nhiễu rule, dễ đóng gói mang sang máy/Agent khác (giữ 85–95% chất lượng).</div>
+      </div>
+      <div class="meta-right">
+        <div>Rule luôn bật: <strong>.agents/rules/story-video-backbone.md</strong></div>
+        <div>Vị trí: <strong>.agents/skills/*/SKILL.md</strong></div>
+      </div>
+    </div>
+
+    <!-- Top Orchestrator Layer -->
+    <div class="box c-dark" style="margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; gap:20px;">
+      <div>
+        <h4>TẦNG ĐIỀU PHỐI (ORCHESTRATOR) — <span class="code">story-video-pipeline/SKILL.md</span> + <span class="code">AGENTS.md</span></h4>
+        <p>Khi khởi động phiên chat, Antigravity <strong>KHÔNG</strong> load hết toàn bộ các skill — chỉ đọc 1–3 dòng mô tả (<span class="code">name + description</span>). Khi có việc cụ thể, Agent mới kéo đúng skill tương ứng vào context.</p>
+      </div>
+      <div style="text-align:right; min-width:300px;">
+        <span class="pill" style="background:#1e3a8a;color:#bfdbfe;">LLM Model = IQ / Văn phong</span>
+        <span class="pill" style="background:#065f46;color:#a7f3d0;">Skills + Ledgers = Sổ tay nghề nghiệp</span>
+        <span class="pill" style="background:#92400e;color:#fde68a;">Scripts + Config = Đôi tay thực thi</span>
+      </div>
+    </div>
+
+    <div class="arrow-v">↓ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↓ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↓ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↓ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↓</div>
+
+    <!-- 5 Modular Skills -->
+    <div class="five-col" style="margin-top:8px;">
+      <div class="box c-purple">
+        <h4>Skill 1 · <span class="code">hook-script-visual</span></h4>
+        <p><strong>Gộp 3 bước gắn chặt:</strong></p>
+        <ul>
+          <li>Viết lại Hook 650–750 từ</li>
+          <li>Phân loại tag + 10 Script 15s</li>
+          <li>10 Ảnh Frame-0 + A1 Gate</li>
+        </ul>
+        <span class="pill" style="background:#ede9fe;color:#5b21b6;">Vì sao gộp? Đồng bộ 1:1 nhân vật/góc máy</span>
+      </div>
+      <div class="box c-emerald">
+        <h4>Skill 2 · <span class="code">write-novel</span></h4>
+        <p><strong>Tách riêng chuyên sáng tác:</strong></p>
+        <ul>
+          <li>Blueprint 6–10 chương</li>
+          <li>Pool 240 tên Mỹ ngẫu nhiên</li>
+          <li>GPT <span class="code">2,150w/ch</span> + cliffhanger</li>
+        </ul>
+        <span class="pill" style="background:#d1fae5;color:#065f46;">Không cần nạp luật camera/BGM</span>
+      </div>
+      <div class="box c-rose">
+        <h4>Skill 3 · <span class="code">audit-novel</span></h4>
+        <p><strong>Tách riêng (tư duy đối kháng):</strong></p>
+        <ul>
+          <li>Layer-1 Python Forensics (0t)</li>
+          <li>Layer-2 LLM 10 tiêu chí seam</li>
+          <li>Auto-fix + chấm điểm 1–5★</li>
+        </ul>
+        <span class="pill" style="background:#ffe4e6;color:#9f1239;">Chống thiên vị “vừa đá bóng vừa thổi còi”</span>
+      </div>
+      <div class="box c-amber">
+        <h4>Skill 4 · <span class="code">video-render-qa</span></h4>
+        <p><strong>Tách riêng vận hành media:</strong></p>
+        <ul>
+          <li>MuseFlows → SV59 → H3 SV33</li>
+          <li>FFmpeg sidechain BGM</li>
+          <li>3-tier <span class="code">post_batch_qa.py</span></li>
+        </ul>
+        <span class="pill" style="background:#fef3c7;color:#92400e;">Chứa 32 lỗi hình/âm thanh &amp; giá</span>
+      </div>
+      <div class="box c-blue">
+        <h4>Skill 5 · <span class="code">pipeline-ops</span></h4>
+        <p><strong>Tách riêng hạ tầng &amp; xuất bản:</strong></p>
+        <ul>
+          <li><span class="code">batch_runner.py</span> &amp; Sheet I:U</li>
+          <li>CMS Playwright &amp; Excel 2-tab</li>
+          <li>Kiểm toán billing <span class="code">3×out</span></li>
+        </ul>
+        <span class="pill" style="background:#dbeafe;color:#1e40af;">Bảo vệ cột F:U, STT Hook, git</span>
+      </div>
+    </div>
+
+    <div class="arrow-v" style="margin:8px 0;">↓ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↓ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↓ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↓ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ↓</div>
+
+    <!-- 4 Permanent Ledgers -->
+    <div class="four-col">
+      <div class="box c-purple" style="border-style:solid;border-width:2px;">
+        <h4>Sổ cái 1 · Hook &amp; Visual</h4>
+        <p><span class="code">HOOK_PLAYBOOK_AND_BUG_LEDGER.md</span></p>
+        <ul>
+          <li>10 archetypes &amp; Ma trận Tag I:U</li>
+          <li>Bug Ledger <strong>#33–#44</strong></li>
+          <li><strong>Runtime JSON:</strong> <span class="code">hook_tag_rules.json</span> + <span class="code">custom_hooks/row_*.md</span> (20 file)</li>
+        </ul>
+      </div>
+      <div class="box c-emerald" style="border-style:solid;border-width:2px;">
+        <h4>Sổ cái 2 · Novel &amp; Audit (Dùng chung)</h4>
+        <p><span class="code">NOVEL_PLAYBOOK_AND_BUG_LEDGER.md</span></p>
+        <ul>
+          <li>Policy GPT <span class="code">2,150w</span> &amp; số liệu A/B</li>
+          <li>Bug Ledger <strong>N-01 → N-12</strong></li>
+          <li><strong>Runtime JSON:</strong> <span class="code">novel_learned_rules.json</span> (tự tiêm vào API mỗi lần gọi!)</li>
+        </ul>
+      </div>
+      <div class="box c-amber" style="border-style:solid;border-width:2px;">
+        <h4>Sổ cái 3 · Video Pool &amp; QA</h4>
+        <p><span class="code">VIDEO_PROVIDER_AND_QA_LEDGER.md</span></p>
+        <ul>
+          <li>3-step routing &amp; giá từng tier</li>
+          <li>Bug Ledger <strong>V-01 → V-08</strong></li>
+          <li>Đồng hành: <span class="code">qa_checklist.md</span> (32 lỗi hình/âm &amp; HARD CHECK v2)</li>
+        </ul>
+      </div>
+      <div class="box c-blue" style="border-style:solid;border-width:2px;">
+        <h4>Sổ cái 4 · Ops, CMS &amp; Excel</h4>
+        <p><span class="code">OPS_CMS_EXCEL_LEDGER.md</span></p>
+        <ul>
+          <li>Quy ước folder, Sheet, CMS, Excel</li>
+          <li>Bug Ledger <strong>O-01 → O-08</strong></li>
+          <li>Billing <span class="code">3×out</span>, Claude spike, Windows lock, git hygiene</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="footer-strip">
+      <span><strong>Vì sao 4 Sổ cái thay vì 1 file khổng lồ hay 10 file vụn?</strong> Gom đúng những mảng <em>luôn sửa &amp; đọc cùng nhau</em> (Hook+Script+Image; Write+Audit Novel), tách biệt hoàn toàn mảng khác domain.</span>
+      <span><strong>Kết quả:</strong> Giảm ~60–75% token nạp dư mỗi phiên làm việc.</span>
+    </div>
+  </section>
+
+  <!-- ==================== DIAGRAM 3: SELF-IMPROVING FEEDBACK LOOP ==================== -->
+  <section class="panel" id="view-loop">
+    <div class="panel-header">
+      <div>
+        <span class="badge" style="background:#d1fae5;color:#047857;">Sơ đồ 3 / 4 · Continuous Self-Improvement Loop</span>
+        <div class="panel-title">Vòng Lặp Tự Học &amp; Tiến Hóa — Chấm Dứt Tình Trạng “Trang Giấy Trắng”</div>
+        <div class="panel-sub">LLM API không tự nhớ từ truyện này sang truyện khác. Hệ thống này biến mọi lỗi phát hiện thành <strong>bài học vĩnh viễn</strong> tự động tiêm vào lần gọi API tiếp theo.</div>
+      </div>
+      <div class="meta-right">
+        <div>Trí nhớ dài hạn: <strong>Git Repo (4 Sổ cái + 2 JSON)</strong></div>
+        <div>Chốt chặn tái phát: <strong>validators.py + test_pipeline_backbone.py</strong></div>
+      </div>
+    </div>
+
+    <!-- Row 1: Steps 1 -> 2 -> 3 -->
+    <div class="loop-row">
+      <div class="box c-blue">
+        <h4>Bước 1 · Sản xuất (Production Run)</h4>
+        <p>Gọi API GPT/MuseFlows/SV3 với <strong>bộ nhớ đang có</strong>:</p>
+        <ul>
+          <li>Novel: tự nạp <span class="code">novel_learned_rules.json</span></li>
+          <li>Script: tự nạp <span class="code">hook_tag_rules.json</span></li>
+          <li>Custom Hook: nạp <span class="code">row_*.md</span></li>
+        </ul>
+      </div>
+      <div class="arrow-h">→</div>
+      <div class="box c-rose">
+        <h4>Bước 2 · Kiểm thử tự động (Automated QA)</h4>
+        <p>Bắt lỗi bằng cả code (0 token) lẫn AI đối kháng:</p>
+        <ul>
+          <li><span class="code">validators.py</span>: chặn lỗi trước khi render</li>
+          <li><span class="code">audit-novel</span>: soi 10 tiêu chí + seam 8 chương</li>
+          <li><span class="code">post_batch_qa.py</span>: FFmpeg + Whisper + Vision</li>
+        </ul>
+      </div>
+      <div class="arrow-h">→</div>
+      <div class="box c-amber">
+        <h4>Bước 3 · Phân tích nguyên nhân gốc</h4>
+        <p>Agent / Con người kiểm tra chéo (chống false-positive):</p>
+        <ul>
+          <li>Tái hiện bằng dẫn chứng nguyên văn/timestamp</li>
+          <li>Phân biệt lỗi <em>prompt</em> vs lỗi <em>code</em> vs lỗi <em>provider</em></li>
+          <li>Xác định chốt chặn rẻ nhất &amp; bền vững nhất</li>
+        </ul>
+      </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:1fr 28px 1fr 28px 1fr; margin:8px 0;">
+      <div class="arrow-v" style="margin:0; color:#6d28d9;">↑ <span style="font-size:11px;font-weight:700;vertical-align:middle;">nạp lại vào phiên chạy sau</span></div>
+      <div></div>
+      <div></div>
+      <div></div>
+      <div class="arrow-v" style="margin:0; color:#047857;">↓ <span style="font-size:11px;font-weight:700;vertical-align:middle;">ghi nhận bài học mới</span></div>
+    </div>
+
+    <!-- Row 2: Steps 6 <- 5 <- 4 -->
+    <div class="loop-row">
+      <div class="box c-purple">
+        <h4>Bước 6 · Khóa bằng Test &amp; Đồng bộ Git</h4>
+        <p>Không bao giờ bị sửa sau làm hỏng trước:</p>
+        <ul>
+          <li>Thêm unit check vào <span class="code">test_pipeline_backbone.py</span></li>
+          <li>Chạy phải đạt <strong>100% PASS</strong></li>
+          <li><span class="code">git commit &amp; push</span> → mang đi máy nào cũng giống hệt</li>
+        </ul>
+      </div>
+      <div class="arrow-h">←</div>
+      <div class="box c-indigo">
+        <h4>Bước 5 · Ghi vào Runtime JSON &amp; Code</h4>
+        <p>Tác động <strong>tức thì 100%</strong> lên mọi lần gọi API kế tiếp:</p>
+        <ul>
+          <li>Novel: thêm 1 dòng vào <span class="code">novel_learned_rules.json</span></li>
+          <li>Video/Script: thêm vào <span class="code">hook_tag_rules.json</span></li>
+          <li>Lỗi máy móc: thêm regex vào <span class="code">validators.py</span></li>
+        </ul>
+      </div>
+      <div class="arrow-h">←</div>
+      <div class="box c-emerald">
+        <h4>Bước 4 · Ghi Sổ Cái (Bug Ledger)</h4>
+        <p>Lưu vết lịch sử để người &amp; Agent mới hiểu <em>vì sao</em>:</p>
+        <ul>
+          <li>Ghi mã lỗi (<span class="code">#45</span>, <span class="code">N-13</span>, <span class="code">V-09</span>, <span class="code">O-09</span>)</li>
+          <li>Đính kèm ví dụ truyện thật + nguyên nhân + fix</li>
+          <li>Dùng lệnh <span class="code">/learn</span> khi muốn lưu nhanh</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="loop-return">
+      <div class="lr-item">
+        <strong>Trí nhớ NGẮN HẠN (Trong 1 truyện)</strong>
+        <span class="code" style="background:rgba(255,255,255,.15);color:#fff;">blueprint.json</span> + <span class="code" style="background:rgba(255,255,255,.15);color:#fff;">rolling_facts.txt</span> + <span class="code" style="background:rgba(255,255,255,.15);color:#fff;">--auto-fix</span>. Chết đi khi kết thúc truyện đó.
+      </div>
+      <div class="lr-item">
+        <strong>Trí nhớ DÀI HẠN CHO AGENT (Markdown)</strong>
+        4 file <span class="code" style="background:rgba(255,255,255,.15);color:#fff;">*_LEDGER.md</span> + 5 <span class="code" style="background:rgba(255,255,255,.15);color:#fff;">SKILL.md</span>. Giúp Agent đọc hiểu toàn bộ lịch sử lỗi trước khi sửa code/prompt.
+      </div>
+      <div class="lr-item">
+        <strong>Trí nhớ DÀI HẠN CHO API (Auto-Injected)</strong>
+        <span class="code" style="background:rgba(255,255,255,.15);color:#fff;">novel_learned_rules.json</span> + <span class="code" style="background:rgba(255,255,255,.15);color:#fff;">hook_tag_rules.json</span>. <strong>Bơm thẳng vào prompt API mỗi lần chạy — không bao giờ là trang giấy trắng!</strong>
+      </div>
+    </div>
+
+    <div class="footer-strip">
+      <span><strong>Nguyên tắc vàng:</strong> Một lỗi đã tốn công phát hiện 1 lần → phải được mã hóa thành <strong>Rule JSON / Validator / Test</strong> để không bao giờ tái phát ở truyện thứ 2.</span>
+      <span><strong>Cập nhật sơ đồ:</strong> Sửa HTML rồi chạy <span class="code">docs/architecture/render_diagrams.py</span></span>
+    </div>
+  </section>
+
+  <!-- ==================== DIAGRAM 4: NOVEL RETENTION & AUDIT ENGINE ==================== -->
+  <section class="panel" id="view-novel">
+    <div class="panel-header">
+      <div>
+        <span class="badge" style="background:#ffe4e6;color:#be123c;">Sơ đồ 4 / 4 · Novel &amp; Audit Deep-Dive</span>
+        <div class="panel-title">Chi Tiết Dây Chuyền Viết Novel Giữ Chân &amp; Kiểm Thử <span class="code" style="font-size:20px;">audit-novel</span> 2 Tầng</div>
+        <div class="panel-sub">Cấu hình production đã khóa theo kết quả A/B test thực tế (5 GPT vs 3 Claude): <strong>gpt-6.3-astra</strong> xuyên suốt, target <strong>2,150 từ/chương</strong>.</div>
+      </div>
+      <div class="meta-right">
+        <div>Bình quân GPT: <strong>~144k billed tokens · 11m 53s / truyện</strong></div>
+        <div>Kèm tự động: <strong>240-name pool + &lt;LEARNED_NOVEL_RULES&gt;</strong></div>
+      </div>
+    </div>
+
+    <div class="novel-top">
+      <div class="box c-blue">
+        <h4>Đầu vào Novel</h4>
+        <p><span class="code">opening.txt</span> + <span class="code">hook.txt</span></p>
+        <ul>
+          <li>Giữ 100% tên gốc trong Hook</li>
+          <li>Khởi tạo seed từ <span class="code">story_id</span></li>
+        </ul>
+      </div>
+      <div class="arrow-h">→</div>
+      <div class="box c-indigo">
+        <h4>1. Blueprint Architect</h4>
+        <p><strong>gpt-6.3-astra (high)</strong> · ~116s</p>
+        <ul>
+          <li>Bơm <strong><span class="code">blueprint_rules</span></strong> (<span class="code">N-01..N-07</span>)</li>
+          <li>Bơm <strong>Pool 6M+6F+6 họ</strong> (cấm Daniel/Claire/Mercer/Tessa…)</li>
+          <li>Khóa <span class="code">pov_lock</span> + <span class="code">macro_question</span></li>
+          <li><strong>Ch 1:</strong> chạm Hook ở 55–65%, vượt Hook 35–45%</li>
+          <li><strong>Ch 1..N-1:</strong> 6 kiểu cliffhanger luân phiên + <span class="code">next_chapter_payoff_contract</span></li>
+        </ul>
+      </div>
+      <div class="arrow-h">→</div>
+      <div class="box c-emerald">
+        <h4>2. Full Novel Writer (8 Ch)</h4>
+        <p><strong>gpt-6.3-astra (medium)</strong> · ~596s</p>
+        <ul>
+          <li>Bơm <strong><span class="code">chapter_rules</span></strong> (<span class="code">N-08..N-13</span>)</li>
+          <li>Target <strong>2,150w/ch</strong> (trần cứng <strong>2,700w</strong>)</li>
+          <li>Thoại cân bằng <strong>45–70%</strong></li>
+          <li>Nhận <span class="code">rolling_facts.txt</span> + <span class="code">&lt;PRIOR_PAYOFF_CONTRACT&gt;</span></li>
+          <li>Cấm lặp câu cuối chương trước &amp; cấm kết ngủ/thứ Hai</li>
+        </ul>
+      </div>
+      <div class="arrow-h">→</div>
+      <div class="box c-rose">
+        <h4>3. Kiểm thử <span class="code">audit-novel</span> (2 Tầng)</h4>
+        <div class="two-col" style="margin-top:6px;">
+          <div style="background:#fff;border:1px solid #fda4af;border-radius:8px;padding:8px;">
+            <strong style="font-size:11.5px;color:#9f1239;">Layer 1 · Python (0 token)</strong>
+            <ul style="font-size:11px;margin-top:3px;">
+              <li>Header &amp; <span class="code">THE END</span></li>
+              <li>Độ dài (1,800–2,850w)</li>
+              <li>Tỷ lệ thoại (&lt;30%)</li>
+              <li>Copy-paste 8-gram seam</li>
+              <li>Nhảy ngôi POV (<span class="code">1stP %</span>)</li>
+              <li>Regex ngủ / thứ Hai / teaser</li>
+            </ul>
+          </div>
+          <div style="background:#fff;border:1px solid #fda4af;border-radius:8px;padding:8px;">
+            <strong style="font-size:11.5px;color:#9f1239;">Layer 2 · GPT high (10 trụ cột)</strong>
+            <ul style="font-size:11px;margin-top:3px;">
+              <li>Bơm <strong><span class="code">audit_watch_rules</span></strong></li>
+              <li>Soi 220w đầu + 260w cuối mọi chương</li>
+              <li>Hook payoff ≤ Ch 1</li>
+              <li>Chống Fake-out seam</li>
+              <li>Lệch giờ/luật Mỹ/đổi tên phụ</li>
+              <li>Kết Ch 8 đóng thật chưa</li>
+            </ul>
+          </div>
+        </div>
+        <p style="margin-top:7px;"><strong>Nếu <span class="code">FAIL</span>:</strong> <span class="code">--auto-fix</span> tự viết lại tối đa 3 chương lỗi (giữ nguyên <span class="code">cliffhanger_beat</span> &amp; <span class="code">pov_lock</span>) → re-audit. Lỗi mới → cập nhật <span class="code">novel_learned_rules.json</span>!</p>
+      </div>
+    </div>
+
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="num">50% → 100%</div>
+        <div class="lbl">Tỷ lệ trả thưởng Hook ngay Chương 1 (8/8 truyện mới)</div>
+      </div>
+      <div class="kpi">
+        <div class="num">3/8 → 0/8</div>
+        <div class="lbl">Fake-out Cliffhangers (0 lỗi trên toàn bộ 56 mối nối chương)</div>
+      </div>
+      <div class="kpi">
+        <div class="num">2.64★ → 4.31★</div>
+        <div class="lbl">Điểm giữ chân TB mỗi chương (+63% · GPT đạt 4.41★)</div>
+      </div>
+      <div class="kpi">
+        <div class="num">0 / 64 chương</div>
+        <div class="lbl">Nhảy ngôi POV · Kết chương đi ngủ · Tường chữ &lt;30% thoại</div>
+      </div>
+    </div>
+
+    <div class="footer-strip">
+      <span><strong>Đầu ra:</strong> <span class="code">full_story.txt</span> + <span class="code">&lt;TITLE&gt;.txt</span> + <span class="code">blueprint.json</span> + <span class="code">rolling_facts.txt</span> + <span class="code">logic_audit.json</span> + <span class="code">api_usage.json</span></span>
+      <span><strong>Chu kỳ nâng cấp:</strong> Đọc <span class="code">logic_audit.json</span> sau mỗi batch → thêm rule vào <span class="code">novel_learned_rules.json</span></span>
+    </div>
+  </section>
+
+</div>
+
+<script>
+function showTab(targetId, btn) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('.panel').forEach(p => {
+    if (targetId === 'all' || p.id === targetId) p.classList.remove('hidden');
+    else p.classList.add('hidden');
+  });
+}
+</script>
+</body>
+</html>

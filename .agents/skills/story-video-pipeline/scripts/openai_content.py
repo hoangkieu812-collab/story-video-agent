@@ -1182,6 +1182,33 @@ def _sample_blueprint_name_pool(seed_key: str, existing_text: str) -> dict[str, 
     }
 
 
+def _load_novel_learned_rules() -> dict[str, list[str]]:
+    """Load machine-readable learned rules from references/novel_learned_rules.json for runtime prompt injection."""
+    rules_path = REFS_DIR / "novel_learned_rules.json"
+    if not rules_path.exists():
+        return {"blueprint_rules": [], "chapter_rules": [], "audit_watch_rules": []}
+    try:
+        data = json.loads(rules_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"blueprint_rules": [], "chapter_rules": [], "audit_watch_rules": []}
+        return {
+            "blueprint_rules": [str(x).strip() for x in (data.get("blueprint_rules") or []) if str(x).strip()],
+            "chapter_rules": [str(x).strip() for x in (data.get("chapter_rules") or []) if str(x).strip()],
+            "audit_watch_rules": [str(x).strip() for x in (data.get("audit_watch_rules") or []) if str(x).strip()],
+        }
+    except Exception:
+        return {"blueprint_rules": [], "chapter_rules": [], "audit_watch_rules": []}
+
+
+def _format_learned_rules_block(section_key: str) -> str:
+    """Format a learned-rules section as an XML-tagged prompt block (empty string if none)."""
+    rules = _load_novel_learned_rules().get(section_key) or []
+    if not rules:
+        return ""
+    body = "\n".join(f"- {r}" for r in rules)
+    return f"<LEARNED_NOVEL_RULES>\n{body}\n</LEARNED_NOVEL_RULES>\n\n"
+
+
 def _build_blueprint_prompt(
     opening_text: str,
     hook_text: str,
@@ -1200,6 +1227,7 @@ def _build_blueprint_prompt(
         f"Surnames: {', '.join(name_pool['surnames'])}\n"
         "</ASSIGNED_NEW_CHARACTER_NAME_POOL>"
     )
+    learned_bp_block = _format_learned_rules_block("blueprint_rules")
     return (
         f"You are a senior American serialized-fiction story architect specializing in high-retention 6–10 chapter web novels "
         "adapted from viral social-media hooks.\n"
@@ -1213,6 +1241,7 @@ def _build_blueprint_prompt(
         "(NEVER default to overused names like Daniel, Claire, Evan, Nora, Elena, Mercer, Bennett, Tessa, Caleb, Hale, or Vance unless already in <OPENING>/<HOOK>).\n"
         "- Lock ONE consistent POV (`pov_lock`, e.g., \"First-person: <Protagonist Name>\") across ALL chapters — NEVER switch abruptly between 1st-person and 3rd-person.\n\n"
         f"{pool_block}\n\n"
+        f"{learned_bp_block}"
         "=== 2. READER RETENTION & SERIALIZATION ARCHITECTURE (MANDATORY) ===\n"
         "A. HOOK PAYOFF RULE (ANTI-DELAY):\n"
         "   - Readers arrive immediately after reading <HOOK>. NEVER stall the hook climax into Chapter 2, 3, or 4.\n"
@@ -1571,9 +1600,11 @@ def cmd_generate_novel(args: argparse.Namespace) -> int:
                 "NO vague cliché teasers ('there's something else you don't know'); NO reflective wrap-up paragraphs AFTER the cliffhanger line."
             )
 
+        learned_ch_block = _format_learned_rules_block("chapter_rules")
         batch_prompt = (
             "Write the requested chapter of a gripping American English serialized novel following <STORY_BIBLE> and <CHAPTER_PLAN> strictly. "
             "Never contradict character ages, alive/dead status, timeline facts, or clue rules.\n\n"
+            f"{learned_ch_block}"
             "POV, CRAFT & RETENTION:\n"
             f"- POV LOCK (STRICT): {pov_lock} — NEVER switch between 1st-person and 3rd-person.\n"
             "- Write ONLY CHAPTER " + str(ch_cursor) + ".\n"
@@ -1928,6 +1959,7 @@ def _run_single_audit_pass(
         '    {"severity": "high"|"medium"|"low", "chapter": "Ch N", "category": "...", "evidence_quote": "...", "description": "...", "fix_instruction": "..."}\n'
         "  ]\n"
         "}\n\n"
+        f"{_format_learned_rules_block('audit_watch_rules')}"
         f"<OPENING>\n{opening_path.read_text(encoding='utf-8').strip() if opening_path.exists() else ''}\n</OPENING>\n\n"
         f"<HOOK>\n{hook_path.read_text(encoding='utf-8').strip() if hook_path.exists() else ''}\n</HOOK>\n\n"
         f"<STORY_BIBLE>\n{bp_txt}\n</STORY_BIBLE>\n\n"
@@ -2079,6 +2111,7 @@ def _rewrite_failed_chapters_from_audit(
         fix_prompt = (
             f"Rewrite ONLY CHAPTER {ch_num} of the novel to fix ALL logic, continuity, and retention defects listed in <AUDIT_ISSUES_TO_FIX> "
             "while obeying <STORY_BIBLE> and <CHAPTER_PLAN> strictly.\n\n"
+            f"{_format_learned_rules_block('chapter_rules')}"
             f"- POV LOCK: {pov_lock}\n"
             f"- Target approximately {ch_target_words} words (strictly {ch_min}–{ch_max} words; HARD CEILING 2,700 words; never truncate).\n"
             "- Maintain 45–70% dialogue lines and short readable paragraphs. NEVER copy-paste sentences from <PREVIOUS_CHAPTER_ENDING>.\n"

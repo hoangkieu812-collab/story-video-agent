@@ -829,14 +829,24 @@ class GlobalVideoPool:
         if provider == "flowsmuse":
             if status in ("provider_cooldown", "server_unavailable"):
                 err_low = err.lower()
+                is_bal_out = flowsmuse_api.is_balance_or_plan_error(err)
                 hard_outage = (
                     status == "provider_cooldown"
+                    or is_bal_out
                     or any(tok in err_low for tok in ("http 50", "connection", "timed out", "stalled", "unreachable", "sslerror", "read timed"))
                 )
                 with self.cv:
                     self.flowsmuse_consec_outage += 1
                     self.flowsmuse_retry_q.append(task)
-                    if hard_outage or self.flowsmuse_consec_outage >= 3:
+                    if is_bal_out:
+                        self._enter_flowsmuse_recovery_locked(err)
+                        if not self.stop_event.is_set():
+                            self.stop_event.set()
+                            _log(
+                                "[VideoPool] MuseFlows CREDITS/TOKENS EXHAUSTED -> PAUSING ENTIRE BATCH "
+                                "(Content Producer stopped; Video Pool paused without falling back to TopAI)."
+                            )
+                    elif hard_outage or self.flowsmuse_consec_outage >= 3:
                         self._enter_flowsmuse_recovery_locked(err)
                     self.cv.notify_all()
                 if not hard_outage and not self.flowsmuse_waiting_recovery:
@@ -1263,9 +1273,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     rows_list: list[int] = []
     if getattr(args, "rows", None):
         rows_list = [int(x.strip()) for x in str(args.rows).split(",") if x.strip().isdigit()]
+    resume_sids = [x.strip() for x in str(getattr(args, "resume_story_ids", None) or "").split(",") if x.strip()]
+    drain_sids = [x.strip() for x in str(getattr(args, "drain_story_ids", None) or "").split(",") if x.strip()]
 
-    count = len(rows_list) if rows_list else max(1, int(args.count))
-    parallel = max(1, min(count, int(args.parallel or batch_cfg.get("content_parallel", 6))))
+    producer_tasks: list[tuple[str, Any]] = [("resume", sid) for sid in resume_sids] + [("row", r) for r in rows_list]
+    if producer_tasks:
+        count = len(producer_tasks)
+    elif drain_sids:
+        count = 0
+    else:
+        count = max(1, int(args.count))
+    parallel = max(1, min(count, int(args.parallel or batch_cfg.get("content_parallel", 6)))) if count > 0 else 1
     mode = str(args.mode or topai_cfg.get("default_mode", "15s")).lower()
     buffer_stories = max(1, int(args.buffer if args.buffer is not None else batch_cfg.get("buffer_stories", 100)))
     mgmuse_workers = int(args.mgmuse_workers if args.mgmuse_workers is not None else batch_cfg.get("mgmuse_workers", 12))
@@ -1353,6 +1371,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             stop_event=stop_event,
         )
         video_pool.start()
+        if drain_sids:
+            enq_drain = 0
+            for dsid in drain_sids:
+                claimed_ids.add(dsid)
+                video_pool.enqueue_story(dsid, release_buffer=False)
+                enq_drain += 1
+            _log(f"[VideoPool] Enqueued {enq_drain} completed Part-1 stories immediately for parallel video rendering.")
         if not force_new:
             # When --resume-existing is active, also drain existing valid Part-1 stories whose videos were interrupted
             manifest0 = pm.load_manifest(runs_dir)
@@ -1381,19 +1406,28 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if stop_event.is_set():
                     return {"slot": slot_idx, "skipped": True, "reason": "stopped_due_to_quota"}
 
-        target_row = rows_list[slot_idx - 1] if (rows_list and slot_idx - 1 < len(rows_list)) else None
-        claimed = _claim_next_story(
-            force_new=(True if target_row is not None else force_new),
-            claim_lock=claim_lock,
-            claimed_ids=claimed_ids,
-            row_index=target_row,
-        )
-        if not claimed.get("ok"):
-            if buffer_sem is not None:
-                buffer_sem.release()
-            return {"slot": slot_idx, "ok": False, "story_id": None, "failed_step": "start-from-sheet", "error": claimed.get("error")}
+        task_spec = producer_tasks[slot_idx - 1] if (producer_tasks and slot_idx - 1 < len(producer_tasks)) else None
+        is_explicit_resume = False
+        if task_spec is not None and task_spec[0] == "resume":
+            sid = str(task_spec[1])
+            with claim_lock:
+                claimed_ids.add(sid)
+            claimed = {"ok": True, "story_id": sid, "resumed": True}
+            is_explicit_resume = True
+        else:
+            target_row = int(task_spec[1]) if (task_spec is not None and task_spec[0] == "row") else None
+            claimed = _claim_next_story(
+                force_new=(True if target_row is not None else force_new),
+                claim_lock=claim_lock,
+                claimed_ids=claimed_ids,
+                row_index=target_row,
+            )
+            if not claimed.get("ok"):
+                if buffer_sem is not None:
+                    buffer_sem.release()
+                return {"slot": slot_idx, "ok": False, "story_id": None, "failed_step": "start-from-sheet", "error": claimed.get("error")}
+            sid = str(claimed["story_id"])
 
-        sid = str(claimed["story_id"])
         cmd = [
             sys.executable,
             str(SCRIPT_DIR / "openai_content.py"),
@@ -1406,7 +1440,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "--skip-excel",
             "--compact",
         ]
-        if claimed.get("resumed") or not force_new:
+        if is_explicit_resume or claimed.get("resumed") or not force_new:
             cmd.append("--resume")
         if publish:
             cmd.append("--publish")
@@ -1442,13 +1476,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         return summary
 
     try:
-        with ThreadPoolExecutor(max_workers=parallel) as content_pool:
-            futs = [content_pool.submit(_produce_one, i) for i in range(1, count + 1)]
-            for f in as_completed(futs):
-                try:
-                    f.result()
-                except Exception as exc:
-                    _log(f"[Producer] Worker exception: {exc}")
+        if count > 0:
+            with ThreadPoolExecutor(max_workers=parallel) as content_pool:
+                futs = [content_pool.submit(_produce_one, i) for i in range(1, count + 1)]
+                for f in as_completed(futs):
+                    try:
+                        f.result()
+                    except Exception as exc:
+                        _log(f"[Producer] Worker exception: {exc}")
 
         if video_pool is not None:
             video_pool.mark_producer_done()
@@ -1524,6 +1559,8 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="Run N stories across decoupled Content Producer + Hybrid Global Video Pool")
     r.add_argument("--count", type=int, default=5, help="Total stories to create (default: 5)")
     r.add_argument("--rows", default=None, help="Optional comma-separated Content AI row indices to run (e.g. '72,132,182')")
+    r.add_argument("--resume-story-ids", default=None, help="Optional comma-separated existing story_ids to resume via run-part1 --resume in parallel with --rows")
+    r.add_argument("--drain-story-ids", default=None, help="Optional comma-separated completed Part-1 story_ids to enqueue directly into GlobalVideoPool immediately")
     r.add_argument("--export-base-dir", default=None, help="Optional export base directory override (sets STORY_VIDEO_EXPORT_DIR)")
     r.add_argument("--parallel", type=int, default=None, help="Content Producer concurrency (default from config.json: 6)")
     r.add_argument("--buffer", type=int, default=None, help="Max stories buffered ahead of video pool (default: 100)")

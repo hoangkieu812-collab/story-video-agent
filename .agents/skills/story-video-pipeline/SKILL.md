@@ -14,9 +14,24 @@ description: >-
 Single source of truth: [config.json](./config.json) (secrets in gitignored `config.local.json`).
 Run all scripts with `.venv\Scripts\python.exe`. **Never read long generated `.txt` files** (`hook.txt`, `full_story.txt`) into agent context unless debugging a failure; read only `--compact` stdout, `runs/story_pipeline/batch_latest.json`, or `DATA/check.txt`.
 
+## Modular Domain Skills (Progressive Disclosure — Load ONLY What You Need)
+
+| Domain Skill | Scope | Permanent Ledger / Runtime Rules |
+| :--- | :--- | :--- |
+| **[hook-script-visual](../hook-script-visual/SKILL.md)** | Hook rewrite, `hook_classifier.py`, 10 15s scripts, SV3 Frame-0 + A1 Gate | [HOOK_PLAYBOOK_AND_BUG_LEDGER.md](./references/HOOK_PLAYBOOK_AND_BUG_LEDGER.md) + `hook_tag_rules.json` + `custom_hooks/` |
+| **[write-novel](../write-novel/SKILL.md)** | 6–10 ch Blueprint, 240-name pool, GPT `2,150w/ch` novel generation | [NOVEL_PLAYBOOK_AND_BUG_LEDGER.md](./references/NOVEL_PLAYBOOK_AND_BUG_LEDGER.md) + `novel_learned_rules.json` |
+| **[audit-novel](../audit-novel/SKILL.md)** | 2-layer novel QA (Python forensics + 10-pillar seam audit + auto-fix) | [NOVEL_PLAYBOOK_AND_BUG_LEDGER.md](./references/NOVEL_PLAYBOOK_AND_BUG_LEDGER.md) + `novel_learned_rules.json` |
+| **[video-render-qa](../video-render-qa/SKILL.md)** | MuseFlows 50w → SV59 → H3 SV33, FFmpeg BGM, 3-tier `post_batch_qa.py` | [VIDEO_PROVIDER_AND_QA_LEDGER.md](./references/VIDEO_PROVIDER_AND_QA_LEDGER.md) + `qa_checklist.md` |
+| **[pipeline-ops](../pipeline-ops/SKILL.md)** | `batch_runner.py`, Google Sheet, CMS, Excel 2-tab, API billing/quota | [OPS_CMS_EXCEL_LEDGER.md](./references/OPS_CMS_EXCEL_LEDGER.md) + `config.json` |
+
+## Architecture Atlas (Shareable Visual Diagrams)
+- Interactive HTML & 4 high-res PNGs: `docs/architecture/PIPELINE_ARCHITECTURE_ATLAS.html` (regenerate with `docs/architecture/render_diagrams.py`).
+
 ## On-Demand References (Load ONLY When Editing Rules or Running QA)
-- **MASTER KNOWLEDGE BACKBONE (Read FIRST before tagging new hooks or changing rules):** [HOOK_PLAYBOOK_AND_BUG_LEDGER.md](./references/HOOK_PLAYBOOK_AND_BUG_LEDGER.md)
-- **2-Layer Novel QA & Retention Auditor Skill:** [audit-novel/SKILL.md](../audit-novel/SKILL.md)
+- **Hook & Tag Backbone:** [HOOK_PLAYBOOK_AND_BUG_LEDGER.md](./references/HOOK_PLAYBOOK_AND_BUG_LEDGER.md)
+- **Novel Backbone & Runtime Memory:** [NOVEL_PLAYBOOK_AND_BUG_LEDGER.md](./references/NOVEL_PLAYBOOK_AND_BUG_LEDGER.md) + [novel_learned_rules.json](./references/novel_learned_rules.json)
+- **Video Provider & QA Ledger:** [VIDEO_PROVIDER_AND_QA_LEDGER.md](./references/VIDEO_PROVIDER_AND_QA_LEDGER.md) + [qa_checklist.md](./references/qa_checklist.md)
+- **Ops, Billing, Sheet, CMS & Excel Ledger:** [OPS_CMS_EXCEL_LEDGER.md](./references/OPS_CMS_EXCEL_LEDGER.md)
 - Hook & Novel rules: [prompt_story_and_hook.md](./references/prompt_story_and_hook.md)
 - 15s Video Scripts rules: [prompt_video_15s.md](./references/prompt_video_15s.md)
 - Per-tag rules (`DOOR_REVEAL`, `COVERT_PA2`, `COVERT_PA1`, etc.): [hook_tag_rules.json](./references/hook_tag_rules.json) + `references/custom_hooks/row_*.md`
@@ -54,6 +69,15 @@ Run all scripts with `.venv\Scripts\python.exe`. **Never read long generated `.t
 ### 2. Drain Pending Part-1 Videos Only
 ```powershell
 .\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\batch_runner.py drain-videos
+```
+
+### 2b. Parallel Recovery (Failed + Missing Stories — NEVER Wait Sequentially!)
+- **Rule:** Never run content `--resume` sequentially before draining videos (a single slow image/story will stall the entire video pool). Always run recovery through `batch_runner.py run` using:
+  - `--drain-story-ids` for already-completed Part-1 stories (enqueued into `GlobalVideoPool` immediately at second 0).
+  - `--resume-story-ids` for failed/in-progress stories (resumed via `run-part1 --resume` in parallel).
+  - `--rows` for unclaimed sheet rows (claimed and produced in parallel).
+```powershell
+.\.venv\Scripts\python.exe .\.agents\skills\story-video-pipeline\scripts\batch_runner.py run --drain-story-ids "story_1479,story_1488" --resume-story-ids "story_1499" --rows "37,40,152" --export-base-dir "G:\VIDEO AI\0.ĐIỀU CHỈNH 31-13" --parallel 32 --buffer 100 --flowsmuse-workers 50 --mgmuse-workers 12 --topai-workers 0 --compact
 ```
 
 ### 3. Single Story Mode

@@ -2,8 +2,15 @@
 
 Workspace for the **Story-to-Video & Web Publishing Agent** (Antigravity & OpenAI Codex).
 
-## Active Skill & Architecture
-- Skill: `.agents/skills/story-video-pipeline/SKILL.md`
+## Active Skills, Ledgers & Architecture
+- **Orchestrator Skill:** `.agents/skills/story-video-pipeline/SKILL.md`
+- **5 Modular Domain Skills (Progressive Disclosure):** `hook-script-visual`, `write-novel`, `audit-novel`, `video-render-qa`, `pipeline-ops` (under `.agents/skills/`).
+- **4 Permanent Bug Ledgers + 2 Runtime Rule JSONs (under `.agents/skills/story-video-pipeline/references/`):**
+  - `HOOK_PLAYBOOK_AND_BUG_LEDGER.md` + `hook_tag_rules.json` (+ `custom_hooks/row_*.md`)
+  - `NOVEL_PLAYBOOK_AND_BUG_LEDGER.md` + `novel_learned_rules.json` (auto-injected into GPT calls in `openai_content.py`)
+  - `VIDEO_PROVIDER_AND_QA_LEDGER.md` + `qa_checklist.md`
+  - `OPS_CMS_EXCEL_LEDGER.md`
+- **Visual Architecture Atlas (shareable HTML + 4 PNGs):** `docs/architecture/PIPELINE_ARCHITECTURE_ATLAS.html`
 - Single source of truth: `.agents/skills/story-video-pipeline/config.json`
 - Secrets (gitignored): `.agents/skills/story-video-pipeline/config.local.json` (`mgmuse_api_key`, `topai_api_keys`, `openai_api_key`, `cms_username`, `cms_password`).
 - **Decoupled 2-Pipeline Batch Architecture (`batch_runner.py` — Updated 2027-01-02):**
